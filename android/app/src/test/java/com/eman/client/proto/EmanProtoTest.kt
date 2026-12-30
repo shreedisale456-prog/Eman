@@ -1,5 +1,6 @@
 package com.eman.client.proto
 
+import com.eman.client.net.PairingTrustManager
 import com.eman.client.net.PinnedSha256TrustManager
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -146,5 +147,13 @@ class EmanProtoTest {
             rejected = true
         }
         assertTrue(rejected)
+
+        // PairingTrustManager captures exact DER SHA-256 for USB TOFU pinning
+        val ptm = PairingTrustManager()
+        ptm.checkServerTrusted(arrayOf(fakeCert), "ECDHE_ECDSA")
+        assertEquals(expectedHash, ptm.capturedCertSha256)
+
+        // SafetyCode formatting XXXX-XX
+        assertEquals("72CF-58", EmanProto.safetyCode("72cf587465dc4d4053bd59a506605298ac141627a715e537c2c342bb24b822b4"))
     }
 }

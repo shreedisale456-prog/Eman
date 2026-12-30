@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+    <style>
+      :root {
+        --ground: #0b0b0b;
+        --surface: #141414;
+        --border: #242424;
+        --ink: #ffffff;
+        --muted: #9ca3af;
+        --blue: #0a84ff;
+        --green: #30d158;
+        --red: #ff3b30;
+        --font-display: sans-serif;
+        --font-mono: monospace;
+      }
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: var(--ground);
+        color: var(--ink);
+        font-family: var(--font-display);
+      }
+      #root {
+        position: relative;
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: var(--ground);
+      }
+      #gl-canvas {
+        position: absolute;
+        inset: 0;
+        width: 1920px;
+        height: 1080px;
+        z-index: 1;
+      }
+      .hud-layer {
+        position: absolute;
+        inset: 0;
+        z-index: 10;
+        pointer-events: none;
+      }
+      .safe-frame {
+        position: absolute;
+        left: 120px;
+        right: 120px;
+        top: 84px;
+        bottom: 84px;
+      }
+      .top-bar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      .brand-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 12px;
+        padding: 10px 20px;
+        background: rgba(20, 20, 20, 0.88);
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        font-family: var(--font-mono);
+        font-size: 20px;
+        letter-spacing: 0.08em;
+      }
+      .dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background: var(--blue);
+      }
+      .phase-tag {
+        padding: 10px 18px;
+        background: rgba(20, 20, 20, 0.88);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        font-family: var(--font-mono);
+        font-size: 18px;
+        color: var(--blue);
+      }
+      .scene-card {
+        position: absolute;
+        left: 0;
+        bottom: 0;
+        max-width: 820px;
+        padding: 28px 34px;
+        background: rgba(20, 20, 20, 0.88);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+      }
+      .eyebrow {
+        font-family: var(--font-mono);
+        font-size: 20px;
+        letter-spacing: 0.14em;
+        color: var(--blue);
+        text-transform: uppercase;
+        margin-bottom: 10px;
+      }
+      .headline {
+        font-size: 48px;
+        font-weight: 700;
+        line-height: 1.15;
+        letter-spacing: -0.02em;
+        margin-bottom: 12px;
+      }
+      .subline {
+        font-size: 28px;
+        line-height: 1.4;
+        color: var(--muted);
+      }
+      .metrics-strip {
+        position: absolute;
+        right: 0;
+        bottom: 0;
+        display: flex;
+        gap: 16px;
+      }
+      .metric-box {
+        padding: 20px 24px;
+        background: rgba(20, 20, 20, 0.9);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        min-width: 190px;
+      }
+      .metric-val {
+        font-family: var(--font-mono);
+        font-size: 32px;
+        font-weight: 700;
+        color: var(--ink);
+      }
+      .metric-lbl {
+        font-family: var(--font-mono);
+        font-size: 18px;
+        color: var(--muted);
+        margin-top: 6px;
+      }
+      .closing-center {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+      }
+      .closing-title {
+        font-size: 76px;
+        font-weight: 700;
+        letter-spacing: -0.03em;
+        margin-bottom: 18px;
+      }
+      .closing-sub {
+        font-family: var(--font-mono);
+        font-size: 28px;
+        color: var(--blue);
+      }
+      .clip-inner {
+        opacity: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      id="root"
+      data-composition-id="main"
+      data-start="0"
+      data-duration="36"
+      data-width="1920"
+      data-height="1080"
+    >
+      <canvas id="gl-canvas" width="1920" height="1080"></canvas>
+
+      <div class="hud-layer">
+        <div class="safe-frame">
+          <div class="top-bar">
+            <div class="brand-pill">
+              <span class="dot"></span>
+              <span>EMAN v1.0.0 • NATIVE REMOTE DESKTOP</span>
+            </div>
+            <div class="phase-tag" id="hud-stage">ARCHITECTURE EXPLAINER</div>
+          </div>
+
+          <!-- Scene 1: 0s - 8s -->
+          <div class="clip" id="scene-1" data-start="0" data-duration="8" data-track-index="0">
+            <div class="clip-inner" id="scene-1-inner">
+              <div class="scene-card">
+                <div class="eyebrow">01 / THE CHALLENGE</div>
+                <div class="headline">Your Desktop, Unchained.</div>
+                <div class="subline">How does a 2-core Windows 10 PC or Apple Silicon Mac stream 60 FPS video to Android at 2% CPU?</div>
+              </div>
+              <div class="metrics-strip">
+                <div class="metric-box">
+                  <div class="metric-val" style="color:#0A84FF">60 FPS</div>
+                  <div class="metric-lbl">1280x720 H.264</div>
+                </div>
+                <div class="metric-box">
+                  <div class="metric-val" style="color:#30D158">2.06%</div>
+                  <div class="metric-lbl">i3-6100 CPU</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Scene 2: 8s - 18s -->
+          <div class="clip" id="scene-2" data-start="8" data-duration="10" data-track-index="0">
+            <div class="clip-inner" id="scene-2-inner">
+              <div class="scene-card">
+                <div class="eyebrow">02 / HARDWARE-ONLY PIPELINE</div>
+                <div class="headline">Zero Software Encoding. Zero Bloat.</div>
+                <div class="subline">DXGI &amp; ScreenCaptureKit feed Intel QuickSync / VideoToolbox directly, while FrameDropQueue(2) drops stale frames and static screens throttle to 2.85 FPS.</div>
+              </div>
+              <div class="metrics-strip">
+                <div class="metric-box">
+                  <div class="metric-val" style="color:#0A84FF">9.45 ms</div>
+                  <div class="metric-lbl">ENCODE / FRAME</div>
+                </div>
+                <div class="metric-box">
+                  <div class="metric-val">2.85 FPS</div>
+                  <div class="metric-lbl">STATIC THROTTLE</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Scene 3: 18s - 27s -->
+          <div class="clip" id="scene-3" data-start="18" data-duration="9" data-track-index="0">
+            <div class="clip-inner" id="scene-3-inner">
+              <div class="scene-card">
+                <div class="eyebrow">03 / ZERO-TRUST TLS 1.3 &amp; KILL-SWITCH</div>
+                <div class="headline">Pinned Encryption. Instant Teardown.</div>
+                <div class="subline">ECDSA P-256 certificate pinning + 6-digit QR PIN across USB, Wi-Fi mDNS, and Tailscale. Ctrl+Alt+Pause severs control in 0.038 ms and frees GPU RAM to 1.50 MB.</div>
+              </div>
+              <div class="metrics-strip">
+                <div class="metric-box">
+                  <div class="metric-val" style="color:#FF3B30">0.038 ms</div>
+                  <div class="metric-lbl">KILL-SWITCH</div>
+                </div>
+                <div class="metric-box">
+                  <div class="metric-val" style="color:#30D158">1.50 MB</div>
+                  <div class="metric-lbl">IDLE HOST RAM</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Scene 4: 27s - 36s -->
+          <div class="clip" id="scene-4" data-start="27" data-duration="9" data-track-index="0">
+            <div class="clip-inner" id="scene-4-inner">
+              <div class="closing-center">
+                <div class="closing-title">eman v1.0.0</div>
+                <div class="closing-sub">Native Speed. Zero Bloat. Everywhere.</div>
+              </div>
+              <div class="metrics-strip">
+                <div class="metric-box">
+                  <div class="metric-val" style="color:#0A84FF">1.97 MB</div>
+                  <div class="metric-lbl">SIGNED ANDROID APK</div>
+                </div>
+                <div class="metric-box">
+                  <div class="metric-val">1.66 MB</div>
+                  <div class="metric-lbl">WINDOWS HOST</div>
+                </div>
+                <div class="metric-box">
+                  <div class="metric-val">1.55 MB</div>
+                  <div class="metric-lbl">MACOS ARM64</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module">
+      import * as THREE from "./assets/vendor/three.module.js";
+
+      const canvas = document.getElementById("gl-canvas");
+      const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+      renderer.setSize(1920, 1080, false);
+      renderer.setPixelRatio(1);
+      renderer.setClearColor(0x0b0b0b, 1);
+
+      const scene = new THREE.Scene();
+      scene.fog = new THREE.FogExp2(0x0b0b0b, 0.045);
+
+      const camera = new THREE.PerspectiveCamera(42, 1920 / 1080, 0.1, 100);
+      camera.position.set(0, 2.4, 11.5);
+
+      // Lighting
+      const amb = new THREE.AmbientLight(0xffffff, 0.55);
+      scene.add(amb);
+      const keyLight = new THREE.DirectionalLight(0x0a84ff, 2.4);
+      keyLight.position.set(6, 8, 6);
+      scene.add(keyLight);
+      const rimLight = new THREE.DirectionalLight(0x30d158, 1.4);
+      rimLight.position.set(-7, 4, -5);
+      scene.add(rimLight);
+      const killLight = new THREE.PointLight(0xff3b30, 0, 12);
+      killLight.position.set(0, 2.5, 2);
+      scene.add(killLight);
+
+      // Subtle architectural grid floor
+      const grid = new THREE.GridHelper(32, 32, 0x242424, 0x161616);
+      grid.position.y = -1.6;
+      scene.add(grid);
+
+      // 1. PC Workstation (Left: x = -4.2)
+      const pcGroup = new THREE.Group();
+      pcGroup.position.set(-4.2, 0.3, 0);
+      const monFrame = new THREE.Mesh(
+        new THREE.BoxGeometry(3.4, 2.1, 0.14),
+        new THREE.MeshStandardMaterial({ color: 0x1c1c1e, metalness: 0.7, roughness: 0.3 })
+      );
+      const monScreen = new THREE.Mesh(
+        new THREE.PlaneGeometry(3.15, 1.85),
+        new THREE.MeshStandardMaterial({ color: 0x0a84ff, emissive: 0x063b7a, emissiveIntensity: 0.9 })
+      );
+      monScreen.position.z = 0.08;
+      const monStand = new THREE.Mesh(
+        new THREE.BoxGeometry(0.35, 0.9, 0.2),
+        new THREE.MeshStandardMaterial({ color: 0x2c2c2e, metalness: 0.8, roughness: 0.25 })
+      );
+      monStand.position.y = -1.4;
+      pcGroup.add(monFrame, monScreen, monStand);
+      scene.add(pcGroup);
+
+      // 2. Central 3D Pipeline Nodes (x = -1.4, 0, +1.4)
+      const nodeColors = [0x0a84ff, 0x30d158, 0x0a84ff];
+      const nodes = [];
+      for (let i = 0; i < 3; i++) {
+        const g = new THREE.Group();
+        g.position.set((i - 1) * 1.65, 0.3, 0);
+        const core = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.48, 1),
+          new THREE.MeshStandardMaterial({
+            color: nodeColors[i],
+            emissive: nodeColors[i],
+            emissiveIntensity: 0.45,
+            wireframe: true,
+          })
+        );
+        const inner = new THREE.Mesh(
+          new THREE.BoxGeometry(0.36, 0.36, 0.36),
+          new THREE.MeshStandardMaterial({ color: 0x141414, metalness: 0.85, roughness: 0.2 })
+        );
+        g.add(core, inner);
+        scene.add(g);
+        nodes.push(g);
+      }
+
+      // TLS 1.3 Hexagonal Shield (visible in Scene 3)
+      const shield = new THREE.Mesh(
+        new THREE.IcosahedronGeometry(2.35, 1),
+        new THREE.MeshStandardMaterial({
+          color: 0x30d158,
+          emissive: 0x0a84ff,
+          emissiveIntensity: 0.35,
+          wireframe: true,
+          transparent: true,
+          opacity: 0.0,
+        })
+      );
+      shield.position.set(0, 0.3, 0);
+      scene.add(shield);
+
+      // 3. Android Phone (Right: x = +4.2)
+      const phoneGroup = new THREE.Group();
+      phoneGroup.position.set(4.2, 0.3, 0);
+      const phoneBody = new THREE.Mesh(
+        new THREE.BoxGeometry(1.35, 2.55, 0.12),
+        new THREE.MeshStandardMaterial({ color: 0x1c1c1e, metalness: 0.75, roughness: 0.25 })
+      );
+      const phoneScreen = new THREE.Mesh(
+        new THREE.PlaneGeometry(1.2, 2.35),
+        new THREE.MeshStandardMaterial({ color: 0x0a84ff, emissive: 0x08428c, emissiveIntensity: 0.95 })
+      );
+      phoneScreen.position.z = 0.07;
+      phoneGroup.add(phoneBody, phoneScreen);
+      scene.add(phoneGroup);
+
+      // Spline & Data Packets flowing PC -> Nodes -> Phone
+      const curve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(-2.5, 0.3, 0),
+        new THREE.Vector3(-1.65, 0.75, 0.4),
+        new THREE.Vector3(0, 0.3, 0),
+        new THREE.Vector3(1.65, -0.15, -0.4),
+        new THREE.Vector3(3.4, 0.3, 0),
+      ]);
+      const tubeGeo = new THREE.TubeGeometry(curve, 64, 0.025, 8, false);
+      const tubeMat = new THREE.MeshBasicMaterial({ color: 0x0a84ff, transparent: true, opacity: 0.45 });
+      scene.add(new THREE.Mesh(tubeGeo, tubeMat));
+
+      const packets = [];
+      const pktGeo = new THREE.SphereGeometry(0.09, 12, 12);
+      for (let i = 0; i < 12; i++) {
+        const m = new THREE.Mesh(
+          pktGeo,
+          new THREE.MeshBasicMaterial({ color: i % 3 === 0 ? 0x30d158 : 0x0a84ff })
+        );
+        scene.add(m);
+        packets.push(m);
+      }
+
+      const stageEl = document.getElementById("hud-stage");
+
+      function renderAtTime(t) {
+        // Deterministic camera choreography
+        if (t < 8) {
+          stageEl.textContent = "01 / DUAL-DEVICE OVERVIEW";
+          const p = t / 8;
+          camera.position.set(-1.2 + p * 1.2, 2.2 - p * 0.3, 11.2 - p * 1.2);
+          camera.lookAt(0, 0.2, 0);
+          shield.material.opacity = 0;
+          killLight.intensity = 0;
+        } else if (t < 18) {
+          stageEl.textContent = "02 / HARDWARE PIPELINE";
+          const p = (t - 8) / 10;
+          const ang = p * 0.85 - 0.4;
+          camera.position.set(Math.sin(ang) * 6.8, 1.8 + Math.sin(p * Math.PI) * 0.6, Math.cos(ang) * 6.8);
+          camera.lookAt(0, 0.3, 0);
+          shield.material.opacity = 0;
+          killLight.intensity = 0;
+        } else if (t < 27) {
+          stageEl.textContent = "03 / TLS 1.3 & KILL-SWITCH";
+          const p = (t - 18) / 9;
+          const ang = 0.45 + p * 1.1;
+          camera.position.set(Math.sin(ang) * 7.6, 2.0, Math.cos(ang) * 7.6);
+          camera.lookAt(0, 0.3, 0);
+          shield.material.opacity = Math.sin(Math.min(p * 2, 1) * Math.PI * 0.5) * 0.55;
+          shield.rotation.y = t * 0.6;
+          // Kill-switch crimson pulse around t=23..25
+          const ksPulse = t > 22.5 && t < 25.5 ? Math.sin(((t - 22.5) / 3) * Math.PI) : 0;
+          killLight.intensity = ksPulse * 6.0;
+          tubeMat.color.setHex(ksPulse > 0.3 ? 0xff3b30 : 0x0a84ff);
+        } else {
+          stageEl.textContent = "04 / EMAN v1.0.0 SHIPPED";
+          const p = (t - 27) / 9;
+          camera.position.set(4.2 * (1 - p * 0.6), 1.4 + p * 0.8, 6.2 + p * 5.2);
+          camera.lookAt(4.2 * (1 - p), 0.3, 0);
+          shield.material.opacity = Math.max(0, 0.4 * (1 - p * 2));
+          killLight.intensity = 0;
+          tubeMat.color.setHex(0x0a84ff);
+        }
+
+        // Deterministic node & device motion
+        nodes.forEach((n, idx) => {
+          n.rotation.y = t * (0.8 + idx * 0.25);
+          n.rotation.x = Math.sin(t * 0.7 + idx) * 0.3;
+        });
+        pcGroup.rotation.y = Math.sin(t * 0.25) * 0.12 + 0.22;
+        phoneGroup.rotation.y = Math.cos(t * 0.3) * 0.15 - 0.25;
+
+        // Deterministic data packets along spline
+        const speed = t > 22.5 && t < 25.5 ? 0.08 : 0.45;
+        packets.forEach((m, idx) => {
+          const u = ((t * speed) + idx / packets.length) % 1.0;
+          curve.getPointAt(u, m.position);
+        });
+
+        renderer.render(scene, camera);
+      }
+
+      // Build paused GSAP timeline registered on window.__timelines["main"]
+      const sim = { t: 0 };
+      const tl = gsap.timeline({ paused: true });
+      tl.to(sim, {
+        t: 36,
+        duration: 36,
+        ease: "none",
+        onUpdate: () => renderAtTime(sim.t),
+      }, 0);
+
+      const scenes = [
+        ["#scene-1-inner", 0, 8],
+        ["#scene-2-inner", 8, 10],
+        ["#scene-3-inner", 18, 9],
+        ["#scene-4-inner", 27, 9],
+      ];
+      for (const [sel, start, dur] of scenes) {
+        tl.fromTo(sel, { opacity: 0, y: 18 }, { opacity: 1, y: 0, duration: 0.45, ease: "power3.out" }, start);
+        tl.to(sel, { opacity: 0, y: -10, duration: 0.35, ease: "power2.in" }, start + dur - 0.4);
+      }
+
+      window.__timelines = window.__timelines || {};
+      window.__timelines["main"] = tl;
+      renderAtTime(0);
+      tl.seek(0);
+    </script>
+  </body>
+</html>

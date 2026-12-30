@@ -89,6 +89,14 @@ object EmanProto {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
+    /** Formats first 6 uppercase hex characters of certSha256 as XXXX-XX (e.g. A7F2-9C). */
+    fun safetyCode(certSha256: String): String {
+        val hex = certSha256.filter { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+            .take(6)
+            .uppercase()
+        return if (hex.length >= 6) "${hex.substring(0, 4)}-${hex.substring(4, 6)}" else hex
+    }
+
     sealed class Packet {
         data class Hello(
             val clientName: String,

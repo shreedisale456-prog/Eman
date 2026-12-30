@@ -2,7 +2,9 @@ use eman_core::security::SecurityStore;
 use qrcode::{Color, QrCode};
 use std::sync::{Arc, OnceLock};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
     FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE,
@@ -23,11 +25,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
-    TranslateMessage, BS_PUSHBUTTON, CW_USEDEFAULT, HICON, ICONINFO, MF_CHECKED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
-    WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    IsWindow, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, BS_PUSHBUTTON,
+    CW_USEDEFAULT, HICON, HWND_BROADCAST, ICONINFO, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
+    WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
 };
 
 const WM_TRAYICON: u32 = WM_APP + 1;
@@ -58,14 +61,37 @@ struct TrayContext {
     idle_icon: HICON,
     active_icon: HICON,
     tray_hwnd: HWND,
-    qr_hwnd: Option<HWND>,
+    qr_hwnd: std::sync::Mutex<Option<HWND>>,
     pending_balloon: std::sync::Mutex<Option<String>>,
+    show_ui_msg: u32,
 }
 
 unsafe impl Send for TrayContext {}
 unsafe impl Sync for TrayContext {}
 
 static TRAY_CTX: OnceLock<Arc<TrayContext>> = OnceLock::new();
+
+pub fn attach_parent_console() {
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+/// Acquires single-instance mutex `Local\EmanHostSingleInstance`.
+/// If another instance is already running, broadcasts `EMAN_HOST_SHOW_UI` and returns `false`.
+pub fn acquire_single_instance_or_focus() -> bool {
+    use windows::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        let _h = CreateMutexW(None, false, w!("Local\\EmanHostSingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let msg = RegisterWindowMessageW(w!("EMAN_HOST_SHOW_UI"));
+            let _ = PostMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+            return false;
+        }
+        true
+    }
+}
 
 pub struct TrayHandle {
     hwnd_raw: isize,
@@ -147,15 +173,17 @@ pub fn run_tray_loop(
         let idle_icon = create_solid_icon(0xFF_8E8E93);
         let active_icon = create_solid_icon(0xFF_0A84FF);
 
+        let show_ui_msg = RegisterWindowMessageW(w!("EMAN_HOST_SHOW_UI"));
         let ctx = Arc::new(TrayContext {
-            security,
+            security: security.clone(),
             port,
             callbacks,
             idle_icon,
             active_icon,
             tray_hwnd: hwnd,
-            qr_hwnd: None,
+            qr_hwnd: std::sync::Mutex::new(None),
             pending_balloon: std::sync::Mutex::new(None),
+            show_ui_msg,
         });
         let _ = TRAY_CTX.set(ctx.clone());
 
@@ -180,6 +208,11 @@ pub fn run_tray_loop(
         on_ready(TrayHandle {
             hwnd_raw: hwnd.0 as isize,
         });
+
+        // Auto-open QR + 6-digit PIN window on first run when 0 devices are paired
+        if security.list_paired_devices().is_empty() {
+            open_qr_modal(&ctx);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -226,9 +259,13 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_TRAYICON => {
             let ev = lparam.0 as u32;
-            if ev == WM_RBUTTONUP || ev == WM_LBUTTONDBLCLK {
+            if ev == WM_RBUTTONUP {
                 if let Some(ctx) = TRAY_CTX.get() {
                     show_context_menu(hwnd, ctx);
+                }
+            } else if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                if let Some(ctx) = TRAY_CTX.get() {
+                    open_qr_modal(ctx);
                 }
             }
             LRESULT(0)
@@ -267,7 +304,15 @@ unsafe extern "system" fn tray_wnd_proc(
             PostQuitMessage(0);
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        other => {
+            if let Some(ctx) = TRAY_CTX.get() {
+                if other == ctx.show_ui_msg {
+                    open_qr_modal(ctx);
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 
@@ -350,7 +395,20 @@ unsafe fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
 }
 
 unsafe fn open_qr_modal(ctx: &TrayContext) {
-    let _ = ctx.security.start_pairing_window();
+    if ctx.security.active_pin_remaining_secs().is_none() {
+        let _ = ctx.security.start_pairing_window();
+    }
+    {
+        let guard = ctx.qr_hwnd.lock().unwrap();
+        if let Some(existing) = *guard {
+            if IsWindow(existing).as_bool() {
+                let _ = ShowWindow(existing, SW_RESTORE);
+                let _ = SetForegroundWindow(existing);
+                let _ = InvalidateRect(existing, None, true);
+                return;
+            }
+        }
+    }
     let hinst = GetModuleHandleW(None).unwrap_or_default();
     let qr_win = CreateWindowExW(
         Default::default(),
@@ -359,22 +417,23 @@ unsafe fn open_qr_modal(ctx: &TrayContext) {
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        360,
-        460,
+        380,
+        490,
         ctx.tray_hwnd,
         None,
         hinst,
         None,
     )
     .unwrap();
+    *ctx.qr_hwnd.lock().unwrap() = Some(qr_win);
 
     let _ = CreateWindowExW(
         Default::default(),
         w!("BUTTON"),
         w!("Regenerate PIN & QR"),
         WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        80,
-        375,
+        90,
+        405,
         180,
         32,
         qr_win,
@@ -385,6 +444,7 @@ unsafe fn open_qr_modal(ctx: &TrayContext) {
 
     windows::Win32::UI::WindowsAndMessaging::SetTimer(qr_win, TIMER_QR_TICK, 1000, None);
     let _ = ShowWindow(qr_win, SW_SHOW);
+    let _ = SetForegroundWindow(qr_win);
 }
 
 unsafe extern "system" fn qr_wnd_proc(
@@ -459,9 +519,15 @@ unsafe extern "system" fn qr_wnd_proc(
                     let _ = DeleteObject(font);
 
                     SetTextColor(hdc, COLORREF(0x00FF840A));
-                    let mut rem_rc = RECT { left: 0, top: 330, right: 344, bottom: 360 };
+                    let mut rem_rc = RECT { left: 0, top: 325, right: 364, bottom: 355 };
                     let mut rem_w: Vec<u16> = format!("Expires in {rem}s").encode_utf16().collect();
                     DrawTextW(hdc, &mut rem_w, &mut rem_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                    let sc = eman_proto::safety_code(&ctx.security.cert_sha256);
+                    SetTextColor(hdc, COLORREF(0x0058D130));
+                    let mut sc_rc = RECT { left: 0, top: 358, right: 364, bottom: 392 };
+                    let mut sc_w: Vec<u16> = format!("Safety Code: {sc}").encode_utf16().collect();
+                    DrawTextW(hdc, &mut sc_w, &mut sc_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 } else {
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, COLORREF(0x00303BFF));

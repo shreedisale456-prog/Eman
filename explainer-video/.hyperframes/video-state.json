@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "historyId": "da1b098d-aba6-470c-bf88-89b98100f3c5",
+  "currentRevision": "043005d2-9c26-4585-9cdc-7a74d2d2142d",
+  "pendingChanges": false,
+  "files": {
+    "AGENTS.md": {
+      "hash": "7aceedd0bf70429a92b51b3574c17287dd1fad5cf5f820bf4bf2807ba6f44fd8",
+      "content": "C:\\Users\\LENOVO\\.cache\\hyperframes\\history\\da1b098d-aba6-470c-bf88-89b98100f3c5\\blobs\\7a\\7aceedd0bf70429a92b51b3574c17287dd1fad5cf5f820bf4bf2807ba6f44fd8"
+    },
+    "CLAUDE.md": {
+      "hash": "90a2f8510f7b1bd050abdcb843fd702e4618d17ee3209b92e0406c9c5330b1bc",
+      "content": "C:\\Users\\LENOVO\\.cache\\hyperframes\\history\\da1b098d-aba6-470c-bf88-89b98100f3c5\\blobs\\90\\90a2f8510f7b1bd050abdcb843fd702e4618d17ee3209b92e0406c9c5330b1bc"
+    },
+    "assets/vendor/three.module.js": {
+      "hash": "39285d39d35cc2200d6f702a4ecdd72289ee905fdc47efee823b3b254221e25d",
+      "content": "C:\\Users\\LENOVO\\.cache\\hyperframes\\history\\da1b098d-aba6-470c-bf88-89b98100f3c5\\blobs\\39\\39285d39d35cc2200d6f702a4ecdd72289ee905fdc47efee823b3b254221e25d"
+    },
+    "hyperframes.json": {
+      "hash": "35a6d4ea79ebe911f0d81705f7aace5d8ff0316b745b0311d56af50c9c237cb7",
+      "content": "C:\\Users\\LENOVO\\.cache\\hyperframes\\history\\da1b098d-aba6-470c-bf88-89b98100f3c5\\blobs\\35\\35a6d4ea79ebe911f0d81705f7aace5d8ff0316b745b0311d56af50c9c237cb7"
+    },
+    "index.html": {
+      "hash": "28848c3c99eed85bf4a9c24db1af12a1abc7fe3c54ecc5155b7dce6fad9ee6f2",
+      "content": "C:\\Users\\LENOVO\\.cache\\hyperframes\\history\\da1b098d-aba6-470c-bf88-89b98100f3c5\\blobs\\28\\28848c3c99eed85bf4a9c24db1af12a1abc7fe3c54ecc5155b7dce6fad9ee6f2"
+    },
+    "meta.json": {
+      "hash": "e8f3bac032281a7ac00974fdb730603b034a3556e4c690fb9e82233a4b6f4947",
+      "content": "C:\\Users\\LENOVO\\.cache\\hyperframes\\history\\da1b098d-aba6-470c-bf88-89b98100f3c5\\blobs\\e8\\e8f3bac032281a7ac00974fdb730603b034a3556e4c690fb9e82233a4b6f4947"
+    },
+    "package-lock.json": {
+      "hash": "dab6d82f7997c0574365bc4d10da60a5e9fd9e5279f2f40bc32919b073817382",
+      "content": "C:\\Users\\LENOVO\\.cache\\hyperframes\\history\\da1b098d-aba6-470c-bf88-89b98100f3c5\\blobs\\da\\dab6d82f7997c0574365bc4d10da60a5e9fd9e5279f2f40bc32919b073817382"
+    },
+    "package.json": {
+      "hash": "4aa9a32c2c805deb885ec6ac02956bdf8b67385f6c630a6c56c771052ae038f2",
+      "content": "C:\\Users\\LENOVO\\.cache\\hyperframes\\history\\da1b098d-aba6-470c-bf88-89b98100f3c5\\blobs\\4a\\4aa9a32c2c805deb885ec6ac02956bdf8b67385f6c630a6c56c771052ae038f2"
+    },
+    "assets/vendor/three.core.js": {
+      "hash": "d1b39908842386771ba74ea324af1e0e9778f9c3667a95fb2e4bef07038519a7",
+      "content": "C:\\Users\\LENOVO\\.cache\\hyperframes\\history\\da1b098d-aba6-470c-bf88-89b98100f3c5\\blobs\\d1\\d1b39908842386771ba74ea324af1e0e9778f9c3667a95fb2e4bef07038519a7"
+    }
+  },
+  "revisions": {
+    "043005d2-9c26-4585-9cdc-7a74d2d2142d": {
+      "actor": {
+        "kind": "outside",
+        "name": "Outside"
+      },
+      "label": "Changed outside the app",
+      "startedAt": 1798622529748,
+      "endedAt": 1798622529753,
+      "files": {
+        "index.html": {
+          "before": "C:\\Users\\LENOVO\\.cache\\hyperframes\\history\\da1b098d-aba6-470c-bf88-89b98100f3c5\\blobs\\80\\803b2516a124d998067761633c31da03a4cbf4d2d33f7055656b39c10446f3fa",
+          "after": "C:\\Users\\LENOVO\\.cache\\hyperframes\\history\\da1b098d-aba6-470c-bf88-89b98100f3c5\\blobs\\28\\28848c3c99eed85bf4a9c24db1af12a1abc7fe3c54ecc5155b7dce6fad9ee6f2"
+        }
+      }
+    }
+  },
+  "checks": {
+    "latest": {
+      "revision": null,
+      "id": "d89363c3-9f5f-439e-94d7-c2fa6d1926b6"
+    },
+    "revisions": {},
+    "unversioned": [
+      {
+        "id": "d89363c3-9f5f-439e-94d7-c2fa6d1926b6",
+        "scope": "project",
+        "report": "G:\\eman\\explainer-video\\.hyperframes\\artifacts\\checks\\d89363c3-9f5f-439e-94d7-c2fa6d1926b6.json",
+        "metadata": {
+          "ok": false,
+          "browserSkipped": false,
+          "options": {
+            "samples": 9,
+            "atTransitions": false,
+            "maxIssues": 80,
+            "collapseStatic": true,
+            "tolerance": 2,
+            "timeout": 45000,
+            "cache": true,
+            "contrast": true,
+            "craft": true,
+            "faces": true,
+            "strict": false,
+            "snapshots": false,
+            "safeZones": [
+              "tiktok",
+              "reels",
+              "shorts"
+            ],
+            "browserGpuMode": "auto",
+            "includeUnmounted": false
+          }
+        },
+        "createdAt": 1798622511902,
+        "contentHash": "b006b148845f0ea49856040633538e8be3696d9b938990640bd3f80343252f13",
+        "revision": null,
+        "inputFingerprint": "369f5b8440819837b8b6f8c3912f1b8b3ea8e38d1677878b30a51feffb717d1e",
+        "inputScope": "local-project-files",
+        "attribution": "unversioned"
+      }
+    ]
+  },
+  "snapshots": {
+    "latest": null,
+    "revisions": {},
+    "unversioned": []
+  },
+  "renders": {
+    "latest": {
+      "id": "46915339-8eb1-4807-9611-907099792f2a",
+      "completedAt": 1798622681494,
+      "output": "G:\\eman\\releases\\v1.0.0\\eman-explainer-v1.0.0.mp4",
+      "status": "completed",
+      "revision": "043005d2-9c26-4585-9cdc-7a74d2d2142d"
+    },
+    "retainedRevisions": [
+      "043005d2-9c26-4585-9cdc-7a74d2d2142d"
+    ]
+  },
+  "pendingArtifactCleanup": []
+}

@@ -9,6 +9,21 @@ pub const MAX_PAYLOAD_LEN: usize = 8 * 1024 * 1024; // 8 MB OOM guard
 pub const MAX_CLIPBOARD_LEN: usize = 65_536; // 64 KB hard safety cap
 pub const DEFAULT_PORT: u16 = 7420;
 
+/// Formats the first 6 uppercase hex characters of `cert_sha256` as `XXXX-XX` (e.g. `A7F2-9C`).
+pub fn safety_code(cert_sha256: &str) -> String {
+    let hex_only: String = cert_sha256
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(6)
+        .collect::<String>()
+        .to_uppercase();
+    if hex_only.len() >= 6 {
+        format!("{}-{}", &hex_only[0..4], &hex_only[4..6])
+    } else {
+        hex_only
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ProtoError {
     #[error("invalid magic bytes: {0:02x?}")]
@@ -565,6 +580,14 @@ mod tests {
             Packet::ClipboardSync(oversized).encode_frame(),
             Err(ProtoError::PayloadTooLarge(_))
         ));
+    }
+
+    #[test]
+    fn test_safety_code_format() {
+        assert_eq!(
+            safety_code("72cf587465dc4d4053bd59a506605298ac141627a715e537c2c342bb24b822b4"),
+            "72CF-58"
+        );
     }
 
     #[test]

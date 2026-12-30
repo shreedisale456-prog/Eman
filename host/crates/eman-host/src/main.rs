@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use anyhow::Result;
 use eman_core::security::{classify_peer_route, start_mdns_advertiser, SecurityStore};
 use eman_core::{AdaptiveFpsController, EncoderConfig, FrameDropQueue, HostService};
@@ -855,14 +857,28 @@ pub fn handle_tls_client(raw_stream: TcpStream, ctrl: Arc<HostController>) -> Re
 }
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    #[cfg(target_os = "windows")]
+    {
+        let has_cli_mode = args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--bench" | "--bench-lifecycle" | "--bench-soak" | "--headless" | "--no-tray" | "--help" | "-h"
+            )
+        });
+        if has_cli_mode {
+            eman_win::tray::attach_parent_console();
+        } else if !eman_win::tray::acquire_single_instance_or_focus() {
+            return Ok(());
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-
-    let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--bench-vt") {
         let count = args
             .get(pos + 1)

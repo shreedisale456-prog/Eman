@@ -1,0 +1,5 @@
+262471195c220182eb5ee57298524261e3a2ed983c6c082ca7b6acf6eb0ee375  eman-android-v1.0.0-debug.apk
+7bf84089b9f43517d633bdbd9da2c5c6c8c55b89003a7783284f14a175b514c0  eman-android-v1.0.0-release.apk
+b860a7fc350f7d87cf6db5ece59f3aadf919c64cb726b2aeb5a7537d05e4c0d8  eman-host-macos-arm64-v1.0.0.tar.gz
+ed7946094ba6e96d3fffa3db1e111aea21be228dccfeeeb5f62d5aae6e5b4bce  eman-host-windows-x64-v1.0.0.zip
+d955bff5fac3a278f1f1fcc2cbd7f1feb259fcd0524bf4a8bf654151c8ab0eb3  QUICKSTART.md

@@ -59,6 +59,7 @@ import com.eman.client.input.TrackpadAction
 import com.eman.client.input.TrackpadEngine
 import com.eman.client.input.ViewportMapper
 import com.eman.client.net.DisconnectCause
+import com.eman.client.net.PairingTrustManager
 import com.eman.client.net.ReconnectDecision
 import com.eman.client.net.ReconnectPolicy
 import com.eman.client.net.TlsPinning
@@ -121,6 +122,7 @@ fun EmanApp() {
     var serverInfo by remember { mutableStateOf<EmanProto.Packet.ServerInfo?>(null) }
     var bannerMsg by remember { mutableStateOf<String?>(null) }
     var showQrScanner by remember { mutableStateOf(false) }
+    var showUsbPairDialog by remember { mutableStateOf(false) }
     var showManualDialog by remember { mutableStateOf(false) }
 
     var fpsText by remember { mutableStateOf("0 fps") }
@@ -253,6 +255,23 @@ fun EmanApp() {
         sess.start()
     }
 
+    fun startUsbPinPair(pin: String) {
+        scope.launch {
+            bannerMsg = "Pairing over USB Direct (TLS 1.3)..."
+            val result = withContext(Dispatchers.IO) {
+                pairUsbPinOnly(store, pin)
+            }
+            result.fold(
+                onSuccess = { rec ->
+                    pairedHosts = store.listHosts()
+                    bannerMsg = null
+                    launchSession(rec, listOf("127.0.0.1") + rec.addrs)
+                },
+                onFailure = { e -> bannerMsg = "USB Pairing failed: ${e.message}" }
+            )
+        }
+    }
+
     fun startPairAndConnect(addrs: List<String>, port: Int, certSha256: String, pin: String) {
         scope.launch {
             bannerMsg = "Pairing over pinned TLS 1.3..."
@@ -357,7 +376,7 @@ fun EmanApp() {
                                     if (firstHost != null) {
                                         launchSession(firstHost, listOf("127.0.0.1") + firstHost.addrs)
                                     } else {
-                                        showManualDialog = true
+                                        showUsbPairDialog = true
                                     }
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
@@ -431,14 +450,36 @@ fun EmanApp() {
                 }
             }
 
-            if (showManualDialog) {
-                ManualPairDialog(
-                    defaultIp = if (usbReady) "127.0.0.1" else "",
-                    onDismiss = { showManualDialog = false },
-                    onSubmit = { ip, port, fp, pin ->
-                        showManualDialog = false
-                        startPairAndConnect(listOf(ip), port, fp, pin)
+            if (showUsbPairDialog) {
+                UsbPinPairDialog(
+                    onDismiss = { showUsbPairDialog = false },
+                    onScanQr = {
+                        showUsbPairDialog = false
+                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                            PackageManager.PERMISSION_GRANTED
+                        ) showQrScanner = true else camPermLauncher.launch(Manifest.permission.CAMERA)
+                    },
+                    onSubmitPin = { pin ->
+                        showUsbPairDialog = false
+                        startUsbPinPair(pin)
                     }
+                )
+            }
+
+            if (showManualDialog) {
+                ManualPairSafetyDialog(
+                    onDismiss = { showManualDialog = false },
+                    onPaired = { rec ->
+                        showManualDialog = false
+                        pairedHosts = store.listHosts()
+                        bannerMsg = null
+                        launchSession(rec, (if (usbReady) listOf("127.0.0.1") else emptyList()) + rec.addrs)
+                    },
+                    onError = { err ->
+                        showManualDialog = false
+                        bannerMsg = "Manual Pairing failed: $err"
+                    },
+                    store = store
                 )
             }
         } else {
@@ -796,35 +837,138 @@ private fun dispatchTrackpadAction(act: TrackpadAction, sess: EmanSession?) {
 }
 
 @Composable
-fun ManualPairDialog(
-    defaultIp: String,
+fun UsbPinPairDialog(
     onDismiss: () -> Unit,
-    onSubmit: (String, Int, String, String) -> Unit
+    onScanQr: () -> Unit,
+    onSubmitPin: (String) -> Unit
 ) {
-    var ip by remember { mutableStateOf(defaultIp) }
-    var port by remember { mutableStateOf("7420") }
-    var fp by remember { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = SurfaceCard,
-        title = { Text("Manual Pair (TLS 1.3)", color = Color.White) },
+        title = { Text("Pair via USB Direct", color = Color.White) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = ip, onValueChange = { ip = it }, label = { Text("IP (LAN / Tailscale / 127.0.0.1)") }, singleLine = true)
-                OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("Port") }, singleLine = true)
-                OutlinedTextField(value = fp, onValueChange = { fp = it }, label = { Text("Cert SHA-256 (64 hex)") }, singleLine = true)
-                OutlinedTextField(value = pin, onValueChange = { pin = it }, label = { Text("6-Digit PIN") }, singleLine = true)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Enter the 6-digit PIN shown on your PC screen. Your PC's TLS 1.3 fingerprint is pinned automatically over the USB cable.",
+                    color = Color(0xFFB0B0B0),
+                    fontSize = 13.sp
+                )
+                OutlinedTextField(
+                    value = pin,
+                    onValueChange = { if (it.length <= 6 && it.all { c -> c.isDigit() }) pin = it },
+                    label = { Text("6-Digit PIN") },
+                    singleLine = true,
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                        keyboardType = androidx.compose.ui.text.input.KeyboardType.Number
+                    )
+                )
+                TextButton(onClick = onScanQr) {
+                    Text("Or Scan QR", color = ElectricBlue)
+                }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onSubmit(ip.trim(), port.toIntOrNull() ?: 7420, fp.trim().lowercase(), pin.trim()) },
+                enabled = pin.length == 6,
+                onClick = { onSubmitPin(pin) },
                 colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
-            ) { Text("Pair", color = Color.White) }
+            ) { Text("Pair & Connect", color = Color.White) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = Color.Gray) } }
+    )
+}
+
+@Composable
+fun ManualPairSafetyDialog(
+    store: PairedHostStore,
+    onDismiss: () -> Unit,
+    onPaired: (PairedHostRecord) -> Unit,
+    onError: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var ip by remember { mutableStateOf("") }
+    var port by remember { mutableStateOf("7420") }
+    var pin by remember { mutableStateOf("") }
+    var pendingSock by remember { mutableStateOf<Pair<SSLSocket, String>?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = {
+            try { pendingSock?.first?.close() } catch (_: Exception) {}
+            onDismiss()
+        },
+        containerColor = SurfaceCard,
+        title = { Text("Manual Pair (Wi-Fi / Tailscale)", color = Color.White) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val p = pendingSock
+                if (p == null) {
+                    OutlinedTextField(value = ip, onValueChange = { ip = it }, label = { Text("Host IP (LAN or Tailscale 100.x)") }, singleLine = true)
+                    OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("Port") }, singleLine = true)
+                    OutlinedTextField(
+                        value = pin,
+                        onValueChange = { if (it.length <= 6 && it.all { c -> c.isDigit() }) pin = it },
+                        label = { Text("6-Digit PIN") },
+                        singleLine = true,
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Number
+                        )
+                    )
+                } else {
+                    val code = EmanProto.safetyCode(p.second)
+                    Text("Confirm Safety Code matches your PC screen:", color = Color(0xFFB0B0B0), fontSize = 13.sp)
+                    Text(code, color = OnlineGreen, fontSize = 26.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                }
+            }
+        },
+        confirmButton = {
+            val p = pendingSock
+            if (p == null) {
+                Button(
+                    enabled = !busy && ip.isNotBlank() && pin.length == 6,
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching { TlsPinning.connectForPairing(ip.trim(), port.toIntOrNull() ?: 7420, 3000) }
+                            }
+                            busy = false
+                            res.fold(
+                                onSuccess = { pendingSock = it },
+                                onFailure = { onError(it.message ?: "TLS connect failed") }
+                            )
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
+                ) { Text(if (busy) "Connecting..." else "Next", color = Color.White) }
+            } else {
+                Button(
+                    enabled = !busy,
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                completePairOnSocket(store, p.first, p.second, listOf(ip.trim()), port.toIntOrNull() ?: 7420, pin)
+                            }
+                            busy = false
+                            res.fold(
+                                onSuccess = { onPaired(it) },
+                                onFailure = { onError(it.message ?: "Pairing rejected") }
+                            )
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = OnlineGreen)
+                ) { Text("Confirm & Pair", color = Color.Black) }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = {
+                try { pendingSock?.first?.close() } catch (_: Exception) {}
+                onDismiss()
+            }) { Text("Cancel", color = Color.Gray) }
+        }
     )
 }
 
@@ -873,6 +1017,46 @@ fun QrScannerOverlay(onScanned: (String) -> Unit, onCancel: () -> Unit) {
             colors = ButtonDefaults.buttonColors(containerColor = DisconnectRed),
             modifier = Modifier.align(Alignment.BottomCenter).padding(24.dp)
         ) { Text("Cancel Scan", color = Color.White) }
+    }
+}
+
+private fun pairUsbPinOnly(store: PairedHostStore, pin: String): Result<PairedHostRecord> {
+    return runCatching {
+        val (sock, capturedSha) = TlsPinning.connectForPairing("127.0.0.1", EmanProto.DEFAULT_PORT, 3000)
+        completePairOnSocket(store, sock, capturedSha, emptyList(), EmanProto.DEFAULT_PORT, pin).getOrThrow()
+    }
+}
+
+private fun completePairOnSocket(
+    store: PairedHostStore,
+    sock: SSLSocket,
+    certSha256: String,
+    addrs: List<String>,
+    port: Int,
+    pin: String
+): Result<PairedHostRecord> {
+    return runCatching {
+        sock.use { s ->
+            val out = BufferedOutputStream(s.outputStream)
+            val inp = BufferedInputStream(s.inputStream)
+            val devId = store.getOrCreateDeviceId()
+            EmanProto.writePacket(out, EmanProto.Packet.PairRequest(pin, devId, Build.MODEL ?: "Android"))
+            val resp = EmanProto.readPacket(inp) as? EmanProto.Packet.PairResponse ?: error("Unexpected response")
+            if (!resp.ok || resp.deviceToken == null || resp.hostId == null) {
+                error(resp.error ?: "Pairing rejected")
+            }
+            val rec = PairedHostRecord(
+                hostId = resp.hostId,
+                hostName = resp.hostName ?: "eman-host",
+                hostOs = "windows",
+                addrs = addrs.filterNot { it == "127.0.0.1" },
+                port = port,
+                certSha256 = certSha256,
+                deviceToken = resp.deviceToken
+            )
+            store.saveHost(rec)
+            rec
+        }
     }
 }
 
