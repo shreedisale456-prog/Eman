@@ -35,7 +35,6 @@ use windows::Win32::Media::MediaFoundation::{
     MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
     MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFMediaType_Video, MFSTARTUP_FULL,
-    MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
@@ -49,7 +48,6 @@ struct GpuColorConverter {
     in_view: ID3D11VideoProcessorInputView,
     out_view: ID3D11VideoProcessorOutputView,
     src_w: u32,
-    src_h: u32,
     dst_w: u32,
     dst_h: u32,
 }
@@ -170,7 +168,6 @@ impl GpuColorConverter {
                 in_view,
                 out_view,
                 src_w,
-                src_h,
                 dst_w,
                 dst_h,
             })
@@ -388,15 +385,20 @@ impl MfH264Encoder {
         out_packets: &mut Vec<EncodedPacket>,
     ) -> Result<()> {
         unsafe {
+            let start = std::time::Instant::now();
             loop {
-                let flags = if wait_for_input && self.need_input_count == 0 {
-                    MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)
-                } else {
-                    MF_EVENT_FLAG_NO_WAIT
-                };
-                let ev = match self.events.GetEvent(flags) {
+                let ev = match self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                     Ok(ev) => ev,
-                    Err(_) => break,
+                    Err(_) => {
+                        if wait_for_input && self.need_input_count == 0 {
+                            if start.elapsed() > std::time::Duration::from_millis(500) {
+                                bail!("MFT timed out waiting for METransformNeedInput");
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            continue;
+                        }
+                        break;
+                    }
                 };
                 let ev_type = ev.GetType()?;
                 if ev_type == METransformNeedInput.0 as u32 {
@@ -425,7 +427,13 @@ impl MfH264Encoder {
             let mut status = 0u32;
             let mut bufs = [out_buf];
             let res = self.transform.ProcessOutput(0, &mut bufs, &mut status);
-            if res.is_err() {
+            if let Err(e) = res {
+                // MF_E_TRANSFORM_STREAM_CHANGE = 0xC00D6D61
+                if e.code().0 == 0xC00D6D61u32 as i32 {
+                    if let Ok(new_mt) = self.transform.GetOutputAvailableType(0, 0) {
+                        let _ = self.transform.SetOutputType(0, &new_mt, 0);
+                    }
+                }
                 return Ok(());
             }
 
