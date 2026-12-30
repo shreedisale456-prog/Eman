@@ -8,6 +8,8 @@ on:
 jobs:
   windows-x64:
     runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/host/target
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -31,9 +33,12 @@ jobs:
           if-no-files-found: error
 
   macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/host/target
     steps:
       - uses: actions/checkout@v4
+      - run: uname -m
       - uses: dtolnay/rust-toolchain@stable
       - name: Verify Zero Warnings in eman-mac
         working-directory: host
