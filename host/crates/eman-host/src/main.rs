@@ -32,6 +32,7 @@ pub struct ActiveSession {
 pub struct HostController {
     pub security: Arc<SecurityStore>,
     pub active_session: Mutex<Option<ActiveSession>>,
+    #[cfg(target_os = "windows")]
     pub tray_handle: Mutex<Option<eman_win::tray::TrayHandle>>,
     pub quit_flag: Arc<AtomicBool>,
 }
@@ -41,6 +42,7 @@ impl HostController {
         Arc::new(Self {
             security,
             active_session: Mutex::new(None),
+            #[cfg(target_os = "windows")]
             tray_handle: Mutex::new(None),
             quit_flag: Arc::new(AtomicBool::new(false)),
         })
@@ -52,6 +54,7 @@ impl HostController {
         if let Some(s) = sess {
             s.running.store(false, Ordering::SeqCst);
             let _ = s.raw_stream.shutdown(Shutdown::Both);
+            #[cfg(target_os = "windows")]
             if let Some(ref th) = *self.tray_handle.lock().unwrap() {
                 th.notify_state_changed();
             }
@@ -121,6 +124,7 @@ fn count_annex_b_nals(data: &[u8]) -> (usize, usize, usize) {
     (sps, pps, idr)
 }
 
+#[cfg(target_os = "windows")]
 fn run_bench(frames: usize) -> Result<()> {
     let svc = active_service();
     let mut capturer = svc.create_capturer()?;
@@ -189,6 +193,7 @@ fn run_bench(frames: usize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
 fn run_bench_lifecycle() -> Result<()> {
     let tmp_dir = std::env::temp_dir().join(format!("eman_bench_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -360,10 +365,12 @@ pub fn handle_tls_client(raw_stream: TcpStream, ctrl: Arc<HostController>) -> Re
             raw_stream: raw_clone.try_clone()?,
         });
     }
+    #[cfg(target_os = "windows")]
     if let Some(ref th) = *ctrl.tray_handle.lock().unwrap() {
         th.notify_state_changed();
         th.show_connect_balloon(&device_name, route);
     }
+    let _ = route;
 
     let hello = match Packet::read_from(&mut tls)? {
         Packet::Hello(h) => h,
@@ -465,7 +472,9 @@ pub fn handle_tls_client(raw_stream: TcpStream, ctrl: Arc<HostController>) -> Re
     let mut input = svc.create_input_injector()?;
     input.set_active_monitor_rect(active_rect);
     let anti_echo = Arc::new(eman_core::ClipboardAntiEcho::default());
-    let mut clip_sync = eman_win::clipboard::WinClipboardSync::new(anti_echo);
+    #[cfg(target_os = "windows")]
+    let mut clip_sync = eman_win::clipboard::WinClipboardSync::new(anti_echo.clone());
+    #[cfg(target_os = "windows")]
     let mut last_clip_poll = Instant::now();
 
     let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(20)));
@@ -481,6 +490,7 @@ pub fn handle_tls_client(raw_stream: TcpStream, ctrl: Arc<HostController>) -> Re
         }
 
         // Poll Windows clipboard every 400ms during active session only
+        #[cfg(target_os = "windows")]
         if last_clip_poll.elapsed() >= Duration::from_millis(400) {
             last_clip_poll = Instant::now();
             if let Some(text) = clip_sync.poll_changed() {
@@ -532,7 +542,10 @@ pub fn handle_tls_client(raw_stream: TcpStream, ctrl: Arc<HostController>) -> Re
                             *switch_req.lock().unwrap() = Some(id);
                         }
                         Ok(Packet::ClipboardSync(text)) => {
+                            #[cfg(target_os = "windows")]
                             let _ = clip_sync.write_remote_text(&text);
+                            #[cfg(not(target_os = "windows"))]
+                            anti_echo.record_remote(&text);
                         }
                         Ok(Packet::MouseEvent(m)) => {
                             let _ = input.handle_mouse(m);
@@ -574,6 +587,7 @@ pub fn handle_tls_client(raw_stream: TcpStream, ctrl: Arc<HostController>) -> Re
             *guard = None;
         }
     }
+    #[cfg(target_os = "windows")]
     if let Some(ref th) = *ctrl.tray_handle.lock().unwrap() {
         th.notify_state_changed();
     }
@@ -592,6 +606,14 @@ fn main() -> Result<()> {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--bench-vt") {
+        let count = args
+            .get(pos + 1)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(30);
+        return eman_mac::run_bench_vt(count);
+    }
+    #[cfg(target_os = "windows")]
     if let Some(pos) = args.iter().position(|a| a == "--bench") {
         let count = args
             .get(pos + 1)
@@ -599,12 +621,13 @@ fn main() -> Result<()> {
             .unwrap_or(150);
         return run_bench(count);
     }
+    #[cfg(target_os = "windows")]
     if args.iter().any(|a| a == "--bench-lifecycle") {
         return run_bench_lifecycle();
     }
 
     let loopback_only = args.iter().any(|a| a == "--loopback-only");
-    let no_tray = args.iter().any(|a| a == "--no-tray");
+    let no_tray = args.iter().any(|a| a == "--no-tray" || a == "--headless");
     let data_dir = args
         .iter()
         .position(|a| a == "--data-dir")

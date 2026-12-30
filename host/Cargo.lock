@@ -169,8 +169,10 @@ name = "eman-mac"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cc",
  "eman-core",
  "eman-proto",
+ "tracing",
 ]
 
 [[package]]
