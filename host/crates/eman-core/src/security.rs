@@ -64,6 +64,7 @@ impl SecurityStore {
         }
     }
 
+    #[allow(deprecated)]
     pub fn load_or_init(data_dir: Option<PathBuf>) -> Result<Arc<Self>> {
         let dir = data_dir.unwrap_or_else(Self::default_data_dir);
         fs::create_dir_all(&dir).context("create data_dir")?;
