@@ -1,0 +1,3 @@
+[build]
+target-dir = "G:/eman/target"
+jobs = 2

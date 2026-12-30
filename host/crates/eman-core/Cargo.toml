@@ -1,0 +1,10 @@
+[package]
+name = "eman-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eman-proto = { path = "../eman-proto" }
+anyhow.workspace = true
+tracing.workspace = true

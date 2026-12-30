@@ -1,0 +1,252 @@
+use anyhow::Result;
+use eman_proto::{KeyEventMsg, MonitorInfo, MouseEventMsg};
+use std::collections::VecDeque;
+use std::process::Command;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    Idle,
+    Handshake,
+    Streaming,
+    Disconnected,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EncoderConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_bps: u32,
+}
+
+impl Default for EncoderConfig {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_bps: 4_000_000,
+        }
+    }
+}
+
+/// Captured raw frame from the OS desktop duplicator.
+/// Platform backends can pass CPU BGRA or GPU-backed handles; for cross-platform
+/// trait uniformity we expose dimensions, dirty-rect flag, and optional BGRA slice.
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub timestamp_us: u64,
+    pub has_dirty_rects: bool,
+    pub bgra_data: Vec<u8>,
+}
+
+pub struct EncodedPacket {
+    pub timestamp_us: u64,
+    pub is_keyframe: bool,
+    pub annex_b_data: Vec<u8>,
+}
+
+pub trait ScreenCapturer: Send {
+    fn primary_monitor(&self) -> Result<MonitorInfo>;
+    /// Capture next frame up to `timeout_ms`. Returns `Ok(None)` on timeout (no new frame).
+    fn capture_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>>;
+}
+
+pub trait VideoEncoder: Send {
+    fn encoder_name(&self) -> &str;
+    fn output_resolution(&self) -> (u32, u32);
+    fn force_keyframe(&mut self) -> Result<()>;
+    fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedPacket>>;
+}
+
+pub trait InputInjector: Send {
+    fn handle_mouse(&mut self, event: MouseEventMsg) -> Result<()>;
+    fn handle_key(&mut self, event: KeyEventMsg) -> Result<()>;
+    fn handle_text(&mut self, text: &str) -> Result<()>;
+    /// Must release every held modifier/key so zero keys stay stuck on disconnect.
+    fn release_all_keys(&mut self) -> Result<()>;
+}
+
+pub trait HostService {
+    fn create_capturer(&self) -> Result<Box<dyn ScreenCapturer>>;
+    fn create_encoder(&self, cfg: EncoderConfig, src_w: u32, src_h: u32) -> Result<Box<dyn VideoEncoder>>;
+    fn create_input_injector(&self) -> Result<Box<dyn InputInjector>>;
+    fn host_os(&self) -> &'static str;
+}
+
+/// Drop-stale-frame bounded queue (max 2 queued frames).
+/// When full, drops the oldest queued frame and sets `force_idr = true`
+/// so the encoder/sender recovers cleanly without latency buildup.
+pub struct FrameDropQueue {
+    inner: Mutex<QueueInner>,
+    cv: Condvar,
+    max_len: usize,
+}
+
+struct QueueInner {
+    frames: VecDeque<EncodedPacket>,
+    force_idr: bool,
+    closed: bool,
+}
+
+impl FrameDropQueue {
+    pub fn new(max_len: usize) -> Self {
+        Self {
+            inner: Mutex::new(QueueInner {
+                frames: VecDeque::with_capacity(max_len),
+                force_idr: false,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+            max_len: max_len.max(1),
+        }
+    }
+
+    /// Push a frame. Returns `true` if an older frame had to be dropped (backpressure).
+    pub fn push(&self, pkt: EncodedPacket) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        let mut dropped = false;
+        while guard.frames.len() >= self.max_len {
+            guard.frames.pop_front();
+            guard.force_idr = true;
+            dropped = true;
+        }
+        guard.frames.push_back(pkt);
+        self.cv.notify_one();
+        dropped
+    }
+
+    pub fn take_force_idr(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        let v = guard.force_idr;
+        guard.force_idr = false;
+        v
+    }
+
+    pub fn request_idr(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.force_idr = true;
+    }
+
+    pub fn pop_timeout(&self, timeout: Duration) -> Option<EncodedPacket> {
+        let mut guard = self.inner.lock().unwrap();
+        let deadline = Instant::now() + timeout;
+        while guard.frames.is_empty() && !guard.closed {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (g, _) = self.cv.wait_timeout(guard, deadline - now).unwrap();
+            guard = g;
+        }
+        guard.frames.pop_front()
+    }
+
+    pub fn close(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.closed = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Static-screen FPS throttling controller:
+/// Drops to 3 FPS (within 2–5 FPS envelope) when DXGI reports zero dirty rects,
+/// and snaps immediately back to target FPS (30–60 FPS) on screen activity.
+pub struct AdaptiveFpsController {
+    active_fps: u32,
+    idle_fps: u32,
+    idle_streak: u32,
+    last_emit: Instant,
+}
+
+impl AdaptiveFpsController {
+    pub fn new(active_fps: u32) -> Self {
+        Self {
+            active_fps: active_fps.clamp(15, 60),
+            idle_fps: 3,
+            idle_streak: 0,
+            last_emit: Instant::now() - Duration::from_secs(1),
+        }
+    }
+
+    pub fn current_interval(&self) -> Duration {
+        let fps = if self.idle_streak >= 10 {
+            self.idle_fps
+        } else {
+            self.active_fps
+        };
+        Duration::from_micros(1_000_000 / fps as u64)
+    }
+
+    pub fn should_emit(&mut self, has_activity: bool) -> bool {
+        if has_activity {
+            self.idle_streak = 0;
+        } else {
+            self.idle_streak = self.idle_streak.saturating_add(1);
+        }
+        let now = Instant::now();
+        if now.duration_since(self.last_emit) >= self.current_interval() {
+            self.last_emit = now;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Helper to run `adb reverse tcp:<port> tcp:<port>` using explicit adb path.
+pub fn setup_adb_reverse(adb_path: &str, port: u16) -> Result<()> {
+    let spec = format!("tcp:{port}");
+    let out = Command::new(adb_path)
+        .args(["reverse", &spec, &spec])
+        .output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("adb reverse failed: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_drop_stale_frame_queue_max_2() {
+        let q = FrameDropQueue::new(2);
+        assert!(!q.push(EncodedPacket {
+            timestamp_us: 1,
+            is_keyframe: true,
+            annex_b_data: vec![1],
+        }));
+        assert!(!q.push(EncodedPacket {
+            timestamp_us: 2,
+            is_keyframe: false,
+            annex_b_data: vec![2],
+        }));
+        // 3rd push drops oldest (1) and sets force_idr
+        assert!(q.push(EncodedPacket {
+            timestamp_us: 3,
+            is_keyframe: false,
+            annex_b_data: vec![3],
+        }));
+        assert!(q.take_force_idr());
+        assert_eq!(q.pop_timeout(Duration::from_millis(10)).unwrap().timestamp_us, 2);
+        assert_eq!(q.pop_timeout(Duration::from_millis(10)).unwrap().timestamp_us, 3);
+    }
+
+    #[test]
+    fn test_adaptive_fps_throttling() {
+        let mut ctrl = AdaptiveFpsController::new(60);
+        for _ in 0..10 {
+            let _ = ctrl.should_emit(false);
+        }
+        assert!(ctrl.current_interval() >= Duration::from_millis(300));
+        let _ = ctrl.should_emit(true);
+        assert!(ctrl.current_interval() <= Duration::from_millis(20));
+    }
+}

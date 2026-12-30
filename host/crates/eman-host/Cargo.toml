@@ -1,0 +1,18 @@
+[package]
+name = "eman-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "eman-host"
+path = "src/main.rs"
+
+[dependencies]
+eman-proto = { path = "../eman-proto" }
+eman-core = { path = "../eman-core" }
+eman-win = { path = "../eman-win" }
+eman-mac = { path = "../eman-mac" }
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
