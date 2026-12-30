@@ -7,6 +7,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 
 object EmanProto {
     const val MAGIC_0: Byte = 0x45 // 'E'
@@ -19,6 +20,10 @@ object EmanProto {
     object MsgType {
         const val HELLO: Byte = 0x01
         const val SERVER_INFO: Byte = 0x02
+        const val PAIR_REQUEST: Byte = 0x03
+        const val PAIR_RESPONSE: Byte = 0x04
+        const val AUTH_REQUEST: Byte = 0x05
+        const val AUTH_RESPONSE: Byte = 0x06
         const val VIDEO_FRAME: Byte = 0x10
         const val REQUEST_KEYFRAME: Byte = 0x11
         const val MOUSE_EVENT: Byte = 0x20
@@ -48,6 +53,39 @@ object EmanProto {
         const val UP: Byte = 1
     }
 
+    data class QrPairingPayload(
+        val v: Int,
+        val hostId: String,
+        val hostName: String,
+        val addrs: List<String>,
+        val port: Int,
+        val certSha256: String,
+        val pin: String
+    )
+
+    fun parseQrPayload(rawJson: String): QrPairingPayload {
+        val j = JSONObject(rawJson)
+        val v = j.getInt("v")
+        require(v == 1) { "Unsupported QR version: $v" }
+        val hostId = j.getString("host_id")
+        val hostName = j.getString("host_name")
+        val port = j.getInt("port")
+        val certSha = j.getString("cert_sha256").lowercase()
+        require(certSha.matches(Regex("^[0-9a-f]{64}$"))) {
+            "Invalid cert_sha256 fingerprint"
+        }
+        val pin = j.getString("pin")
+        require(pin.matches(Regex("^\\d{6}$"))) { "Invalid 6-digit PIN" }
+        val arr = j.getJSONArray("addrs")
+        val addrs = (0 until arr.length()).map { arr.getString(it) }
+        return QrPairingPayload(v, hostId, hostName, addrs, port, certSha, pin)
+    }
+
+    fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
     sealed class Packet {
         data class Hello(
             val clientName: String,
@@ -68,6 +106,30 @@ object EmanProto {
             val hostName: String,
             val monitors: List<MonitorInfo>,
             val codec: String
+        ) : Packet()
+
+        data class PairRequest(
+            val pin: String,
+            val deviceId: String,
+            val deviceName: String
+        ) : Packet()
+
+        data class PairResponse(
+            val ok: Boolean,
+            val deviceToken: String?,
+            val hostId: String?,
+            val hostName: String?,
+            val error: String?
+        ) : Packet()
+
+        data class AuthRequest(
+            val deviceId: String,
+            val deviceToken: String
+        ) : Packet()
+
+        data class AuthResponse(
+            val ok: Boolean,
+            val error: String?
         ) : Packet()
 
         data class VideoFrame(
@@ -127,6 +189,38 @@ object EmanProto {
                 }
                 MsgType.SERVER_INFO to json.toString().toByteArray(Charsets.UTF_8)
             }
+            is Packet.PairRequest -> {
+                val json = JSONObject().apply {
+                    put("pin", packet.pin)
+                    put("device_id", packet.deviceId)
+                    put("device_name", packet.deviceName)
+                }
+                MsgType.PAIR_REQUEST to json.toString().toByteArray(Charsets.UTF_8)
+            }
+            is Packet.PairResponse -> {
+                val json = JSONObject().apply {
+                    put("ok", packet.ok)
+                    put("device_token", packet.deviceToken ?: JSONObject.NULL)
+                    put("host_id", packet.hostId ?: JSONObject.NULL)
+                    put("host_name", packet.hostName ?: JSONObject.NULL)
+                    put("error", packet.error ?: JSONObject.NULL)
+                }
+                MsgType.PAIR_RESPONSE to json.toString().toByteArray(Charsets.UTF_8)
+            }
+            is Packet.AuthRequest -> {
+                val json = JSONObject().apply {
+                    put("device_id", packet.deviceId)
+                    put("device_token", packet.deviceToken)
+                }
+                MsgType.AUTH_REQUEST to json.toString().toByteArray(Charsets.UTF_8)
+            }
+            is Packet.AuthResponse -> {
+                val json = JSONObject().apply {
+                    put("ok", packet.ok)
+                    put("error", packet.error ?: JSONObject.NULL)
+                }
+                MsgType.AUTH_RESPONSE to json.toString().toByteArray(Charsets.UTF_8)
+            }
             is Packet.VideoFrame -> {
                 val buf = ByteBuffer.allocate(9 + packet.nalData.size).order(ByteOrder.BIG_ENDIAN)
                 buf.putLong(packet.timestampUs)
@@ -169,7 +263,7 @@ object EmanProto {
         frame.put(MAGIC_1)
         frame.put(VERSION)
         frame.put(msgType)
-        frame.put(0) // Flags = 0
+        frame.put(0)
         frame.putInt(payload.size)
         frame.put(payload)
         return frame.array()
@@ -195,6 +289,9 @@ object EmanProto {
         }
         return decodePayload(msgType, payload)
     }
+
+    private fun JSONObject.optStringOrNull(key: String): String? =
+        if (isNull(key)) null else optString(key)
 
     fun decodePayload(msgType: Byte, payload: ByteArray): Packet {
         return when (msgType) {
@@ -224,6 +321,38 @@ object EmanProto {
                     hostName = j.getString("host_name"),
                     monitors = mons,
                     codec = j.getString("codec")
+                )
+            }
+            MsgType.PAIR_REQUEST -> {
+                val j = JSONObject(String(payload, Charsets.UTF_8))
+                Packet.PairRequest(
+                    pin = j.getString("pin"),
+                    deviceId = j.getString("device_id"),
+                    deviceName = j.getString("device_name")
+                )
+            }
+            MsgType.PAIR_RESPONSE -> {
+                val j = JSONObject(String(payload, Charsets.UTF_8))
+                Packet.PairResponse(
+                    ok = j.getBoolean("ok"),
+                    deviceToken = j.optStringOrNull("device_token"),
+                    hostId = j.optStringOrNull("host_id"),
+                    hostName = j.optStringOrNull("host_name"),
+                    error = j.optStringOrNull("error")
+                )
+            }
+            MsgType.AUTH_REQUEST -> {
+                val j = JSONObject(String(payload, Charsets.UTF_8))
+                Packet.AuthRequest(
+                    deviceId = j.getString("device_id"),
+                    deviceToken = j.getString("device_token")
+                )
+            }
+            MsgType.AUTH_RESPONSE -> {
+                val j = JSONObject(String(payload, Charsets.UTF_8))
+                Packet.AuthResponse(
+                    ok = j.getBoolean("ok"),
+                    error = j.optStringOrNull("error")
                 )
             }
             MsgType.VIDEO_FRAME -> {

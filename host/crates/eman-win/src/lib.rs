@@ -4,6 +4,8 @@ mod capture;
 mod encoder;
 #[cfg(windows)]
 mod input;
+#[cfg(windows)]
+pub mod tray;
 
 use anyhow::Result;
 use eman_core::{
@@ -64,6 +66,33 @@ pub fn current_process_stats() -> (f64, u64) {
         };
         let cpu_sec = ft_to_sec(kernel) + ft_to_sec(user);
         (cpu_sec, peak_mb)
+    }
+}
+
+#[cfg(windows)]
+pub fn current_working_set_mb() -> f64 {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe {
+        let proc = GetCurrentProcess();
+        let mut mem = PROCESS_MEMORY_COUNTERS::default();
+        mem.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(proc, &mut mem, mem.cb).is_ok() {
+            mem.WorkingSetSize as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn trim_working_set() {
+    use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
     }
 }
 

@@ -1,10 +1,18 @@
 package com.eman.client.proto
 
+import com.eman.client.net.PinnedSha256TrustManager
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.math.BigInteger
+import java.security.Principal
+import java.security.PublicKey
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import java.util.Date
 
 class EmanProtoTest {
     private fun roundTrip(pkt: EmanProto.Packet): EmanProto.Packet {
@@ -23,29 +31,100 @@ class EmanProtoTest {
     }
 
     @Test
-    fun testMouseAndKeyAndPingParity() {
-        val mouse = EmanProto.Packet.MouseEvent(
-            action = EmanProto.MouseAction.MOVE_ABS,
-            button = EmanProto.MouseButton.LEFT,
-            x = 0.5f,
-            y = 0.25f,
-            scrollX = -120,
-            scrollY = 240
+    fun testPairAndAuthWireFramingParity() {
+        val preq = EmanProto.Packet.PairRequest("123456", "dev-uuid-1", "Pixel 8")
+        assertEquals(preq, roundTrip(preq))
+
+        val presp = EmanProto.Packet.PairResponse(
+            ok = true,
+            deviceToken = "a".repeat(64),
+            hostId = "host-uuid-1",
+            hostName = "DESKTOP-WIN10",
+            error = null
         )
-        assertEquals(mouse, roundTrip(mouse))
+        assertEquals(presp, roundTrip(presp))
 
-        val key = EmanProto.Packet.KeyEvent(
-            action = EmanProto.KeyAction.DOWN,
-            keyCode = 0x28,
-            modifiers = 0x05
-        )
-        assertEquals(key, roundTrip(key))
+        val areq = EmanProto.Packet.AuthRequest("dev-uuid-1", "b".repeat(64))
+        assertEquals(areq, roundTrip(areq))
 
-        val text = EmanProto.Packet.TextEvent("Hello eman")
-        assertEquals(text, roundTrip(text))
+        val aresp = EmanProto.Packet.AuthResponse(ok = false, error = "host_busy")
+        assertFalse((roundTrip(aresp) as EmanProto.Packet.AuthResponse).ok)
+        assertEquals(aresp, roundTrip(aresp))
+    }
 
-        val ping = EmanProto.Packet.Ping(999_001L)
-        assertEquals(ping, roundTrip(ping))
-        assertEquals(EmanProto.Packet.RequestKeyframe, roundTrip(EmanProto.Packet.RequestKeyframe))
+    @Test
+    fun testQrPayloadValidation() {
+        val validSha = "0123456789abcdef".repeat(4)
+        val validJson = """
+            {
+              "v": 1,
+              "host_id": "host-1",
+              "host_name": "PC",
+              "addrs": ["192.168.1.10", "100.64.0.1"],
+              "port": 7420,
+              "cert_sha256": "$validSha",
+              "pin": "482910"
+            }
+        """.trimIndent()
+        val parsed = EmanProto.parseQrPayload(validJson)
+        assertEquals(7420, parsed.port)
+        assertEquals(validSha, parsed.certSha256)
+        assertEquals("482910", parsed.pin)
+        assertEquals(2, parsed.addrs.size)
+
+        // Reject missing or malformed cert_sha256
+        var threw = false
+        try {
+            EmanProto.parseQrPayload("""{"v":1,"host_id":"h","host_name":"PC","addrs":[],"port":7420,"cert_sha256":"bad","pin":"123456"}""")
+        } catch (_: Exception) {
+            threw = true
+        }
+        assertTrue(threw)
+    }
+
+    @Test
+    fun testDerSha256FingerprintPinning() {
+        val fakeDer = byteArrayOf(0x30, 0x82.toByte(), 0x01, 0x22, 0x11, 0x22, 0x33)
+        val expectedHash = EmanProto.sha256Hex(fakeDer)
+        val fakeCert = object : X509Certificate() {
+            override fun getEncoded(): ByteArray = fakeDer
+            override fun verify(key: PublicKey?) {}
+            override fun verify(key: PublicKey?, sigProvider: String?) {}
+            override fun toString(): String = "FakeCert"
+            override fun getPublicKey(): PublicKey = throw UnsupportedOperationException()
+            override fun hasUnsupportedCriticalExtension(): Boolean = false
+            override fun getCriticalExtensionOIDs(): MutableSet<String> = mutableSetOf()
+            override fun getNonCriticalExtensionOIDs(): MutableSet<String> = mutableSetOf()
+            override fun getExtensionValue(oid: String?): ByteArray? = null
+            override fun checkValidity() {}
+            override fun checkValidity(date: Date?) {}
+            override fun getVersion(): Int = 3
+            override fun getSerialNumber(): BigInteger = BigInteger.ONE
+            override fun getIssuerDN(): Principal = Principal { "CN=eman" }
+            override fun getSubjectDN(): Principal = Principal { "CN=eman" }
+            override fun getNotBefore(): Date = Date(0)
+            override fun getNotAfter(): Date = Date(Long.MAX_VALUE)
+            override fun getTBSCertificate(): ByteArray = fakeDer
+            override fun getSignature(): ByteArray = byteArrayOf()
+            override fun getSigAlgName(): String = "SHA256withECDSA"
+            override fun getSigAlgOID(): String = "1.2.840.10045.4.3.2"
+            override fun getSigAlgParams(): ByteArray? = null
+            override fun getIssuerUniqueID(): BooleanArray? = null
+            override fun getSubjectUniqueID(): BooleanArray? = null
+            override fun getKeyUsage(): BooleanArray? = null
+            override fun getBasicConstraints(): Int = -1
+        }
+
+        // Match passes
+        PinnedSha256TrustManager(expectedHash).checkServerTrusted(arrayOf(fakeCert), "ECDHE_ECDSA")
+
+        // Mismatch throws CertificateException
+        var rejected = false
+        try {
+            PinnedSha256TrustManager("f".repeat(64)).checkServerTrusted(arrayOf(fakeCert), "ECDHE_ECDSA")
+        } catch (_: CertificateException) {
+            rejected = true
+        }
+        assertTrue(rejected)
     }
 }

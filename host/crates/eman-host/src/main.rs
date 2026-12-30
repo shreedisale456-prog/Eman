@@ -1,11 +1,15 @@
 use anyhow::Result;
-use eman_core::{
-    AdaptiveFpsController, EncoderConfig, FrameDropQueue, HostService,
+use eman_core::security::{classify_peer_route, start_mdns_advertiser, SecurityStore};
+use eman_core::{AdaptiveFpsController, EncoderConfig, FrameDropQueue, HostService};
+use eman_proto::{
+    AuthResponseMsg, Packet, PairResponseMsg, ServerInfoMsg, DEFAULT_PORT,
 };
-use eman_proto::{Packet, ServerInfoMsg, DEFAULT_PORT};
-use std::net::{TcpListener, TcpStream};
+use rustls::{ServerConnection, StreamOwned};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
@@ -16,6 +20,81 @@ fn active_service() -> Box<dyn HostService> {
 #[cfg(target_os = "macos")]
 fn active_service() -> Box<dyn HostService> {
     Box::new(eman_mac::MacHostService)
+}
+
+pub struct ActiveSession {
+    pub device_id: String,
+    pub device_name: String,
+    pub running: Arc<AtomicBool>,
+    pub raw_stream: TcpStream,
+}
+
+pub struct HostController {
+    pub security: Arc<SecurityStore>,
+    pub active_session: Mutex<Option<ActiveSession>>,
+    pub tray_handle: Mutex<Option<eman_win::tray::TrayHandle>>,
+    pub quit_flag: Arc<AtomicBool>,
+}
+
+impl HostController {
+    pub fn new(security: Arc<SecurityStore>) -> Arc<Self> {
+        Arc::new(Self {
+            security,
+            active_session: Mutex::new(None),
+            tray_handle: Mutex::new(None),
+            quit_flag: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn kill_active_session(&self) -> Option<Duration> {
+        let t0 = Instant::now();
+        let sess = self.active_session.lock().unwrap().take();
+        if let Some(s) = sess {
+            s.running.store(false, Ordering::SeqCst);
+            let _ = s.raw_stream.shutdown(Shutdown::Both);
+            if let Some(ref th) = *self.tray_handle.lock().unwrap() {
+                th.notify_state_changed();
+            }
+            return Some(t0.elapsed());
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl eman_win::tray::TrayCallbacks for HostController {
+    fn active_device_name(&self) -> Option<String> {
+        self.active_session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.device_name.clone())
+    }
+
+    fn trigger_kill_switch(&self) {
+        if let Some(d) = self.kill_active_session() {
+            tracing::warn!("Kill-Switch triggered in {:.2} ms", d.as_secs_f64() * 1000.0);
+        }
+    }
+
+    fn revoke_device(&self, device_id: &str) {
+        let _ = self.security.revoke_device(device_id);
+        let matches_active = self
+            .active_session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.device_id == device_id)
+            .unwrap_or(false);
+        if matches_active {
+            let _ = self.kill_active_session();
+        }
+    }
+
+    fn request_quit(&self) {
+        self.quit_flag.store(true, Ordering::SeqCst);
+        let _ = self.kill_active_session();
+    }
 }
 
 fn count_annex_b_nals(data: &[u8]) -> (usize, usize, usize) {
@@ -110,32 +189,198 @@ fn run_bench(frames: usize) -> Result<()> {
     Ok(())
 }
 
-fn handle_client(mut stream: TcpStream) -> Result<()> {
-    stream.set_nodelay(true)?;
-    let svc = active_service();
+fn run_bench_lifecycle() -> Result<()> {
+    let tmp_dir = std::env::temp_dir().join(format!("eman_bench_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let sec = SecurityStore::load_or_init(Some(tmp_dir.clone()))?;
+    let ctrl = HostController::new(sec.clone());
 
-    let hello = match Packet::read_from(&mut stream)? {
+    eman_win::trim_working_set();
+    std::thread::sleep(Duration::from_millis(100));
+    let idle_ram = eman_win::current_working_set_mb();
+    println!("=== eman-host Lazy Lifecycle & 3-Cycle Soak Benchmark ===");
+    println!("Idle RAM (before connect): {idle_ram:.2} MB");
+
+    let svc = active_service();
+    let mut encode_ms_samples = Vec::new();
+    let mut cpu_samples = Vec::new();
+
+    for cycle in 1..=3 {
+        let (cpu_start, _) = eman_win::current_process_stats();
+        let wall_start = Instant::now();
+
+        {
+            let mut capturer = svc.create_capturer()?;
+            let mon = capturer.primary_monitor()?;
+            let mut encoder = svc.create_encoder(EncoderConfig::default(), mon.width, mon.height)?;
+            let mut last_frame = None;
+            let mut count = 0usize;
+            let mut enc_ns = 0u128;
+            while count < 45 {
+                if let Some(f) = capturer.capture_frame(16)? {
+                    last_frame = Some(f);
+                }
+                if let Some(ref frame) = last_frame {
+                    if count == 0 {
+                        let _ = encoder.force_keyframe();
+                    }
+                    let t0 = Instant::now();
+                    let _ = encoder.encode(frame)?;
+                    enc_ns += t0.elapsed().as_nanos();
+                    count += 1;
+                }
+            }
+            let avg_ms = (enc_ns as f64 / 1_000_000.0) / count as f64;
+            encode_ms_samples.push(avg_ms);
+            let active_ram = eman_win::current_working_set_mb();
+            let wall_s = wall_start.elapsed().as_secs_f64().max(0.001);
+            let (cpu_end, _) = eman_win::current_process_stats();
+            let lcpu = std::thread::available_parallelism()
+                .map(|n| n.get() as f64)
+                .unwrap_or(4.0);
+            let cpu_pct = ((cpu_end - cpu_start).max(0.0) / wall_s) * 100.0 / lcpu;
+            cpu_samples.push(cpu_pct);
+
+            println!(
+                "Cycle {cycle} Active RAM: {active_ram:.2} MB | Encode: {avg_ms:.2} ms/frame | CPU: {cpu_pct:.2}%"
+            );
+            // Explicitly drop capturer & encoder at end of scope
+        }
+
+        let _ = ctrl.kill_active_session();
+        eman_win::trim_working_set();
+        std::thread::sleep(Duration::from_millis(120));
+        let post_ram = eman_win::current_working_set_mb();
+        println!("Cycle {cycle} Post-Disconnect RAM: {post_ram:.2} MB");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+pub fn handle_tls_client(raw_stream: TcpStream, ctrl: Arc<HostController>) -> Result<()> {
+    raw_stream.set_nodelay(true)?;
+    let peer_ip = raw_stream.peer_addr().map(|a| a.ip()).unwrap_or_else(|_| "127.0.0.1".parse().unwrap());
+    let route = classify_peer_route(peer_ip);
+    let raw_clone = raw_stream.try_clone()?;
+
+    let conn = ServerConnection::new(ctrl.security.tls_config.clone())?;
+    let mut tls = StreamOwned::new(conn, raw_stream);
+
+    // Phase 2 Auth Gate: ONLY PairRequest or AuthRequest accepted!
+    let (device_id, device_name) = loop {
+        match Packet::read_from(&mut tls)? {
+            Packet::PairRequest(req) => {
+                match ctrl.security.try_pair(&req.pin, &req.device_id, &req.device_name) {
+                    Ok(token) => {
+                        let resp = Packet::PairResponse(PairResponseMsg {
+                            ok: true,
+                            device_token: Some(token),
+                            host_id: Some(ctrl.security.host_config.host_id.clone()),
+                            host_name: Some(ctrl.security.host_config.host_name.clone()),
+                            error: None,
+                        });
+                        resp.write_to(&mut tls)?;
+                        // After pairing, wait for AuthRequest (or client can reconnect)
+                        continue;
+                    }
+                    Err(err_code) => {
+                        let resp = Packet::PairResponse(PairResponseMsg {
+                            ok: false,
+                            device_token: None,
+                            host_id: None,
+                            host_name: None,
+                            error: Some(err_code.into()),
+                        });
+                        resp.write_to(&mut tls)?;
+                        continue;
+                    }
+                }
+            }
+            Packet::AuthRequest(req) => {
+                if let Some(name) = ctrl.security.verify_auth(&req.device_id, &req.device_token) {
+                    // Single Active Controller check
+                    let mut busy_other = false;
+                    let mut same_device_stale: Option<ActiveSession> = None;
+                    {
+                        let mut guard = ctrl.active_session.lock().unwrap();
+                        if let Some(ref existing) = *guard {
+                            if existing.device_id == req.device_id {
+                                same_device_stale = guard.take();
+                            } else {
+                                busy_other = true;
+                            }
+                        }
+                    }
+                    if let Some(stale) = same_device_stale {
+                        stale.running.store(false, Ordering::SeqCst);
+                        let _ = stale.raw_stream.shutdown(Shutdown::Both);
+                    }
+                    if busy_other {
+                        Packet::AuthResponse(AuthResponseMsg {
+                            ok: false,
+                            error: Some("host_busy".into()),
+                        })
+                        .write_to(&mut tls)?;
+                        return Ok(());
+                    }
+                    Packet::AuthResponse(AuthResponseMsg {
+                        ok: true,
+                        error: None,
+                    })
+                    .write_to(&mut tls)?;
+                    break (req.device_id, name);
+                } else {
+                    Packet::AuthResponse(AuthResponseMsg {
+                        ok: false,
+                        error: Some("unauthorized".into()),
+                    })
+                    .write_to(&mut tls)?;
+                    return Ok(());
+                }
+            }
+            other => {
+                tracing::warn!(
+                    "Auth Gate rejected unauthenticated packet {:?} from {}",
+                    other.msg_type(),
+                    peer_ip
+                );
+                return Ok(());
+            }
+        }
+    };
+
+    let running = Arc::new(AtomicBool::new(true));
+    {
+        let mut guard = ctrl.active_session.lock().unwrap();
+        *guard = Some(ActiveSession {
+            device_id: device_id.clone(),
+            device_name: device_name.clone(),
+            running: running.clone(),
+            raw_stream: raw_clone.try_clone()?,
+        });
+    }
+    if let Some(ref th) = *ctrl.tray_handle.lock().unwrap() {
+        th.notify_state_changed();
+        th.show_connect_balloon(&device_name, route);
+    }
+
+    let hello = match Packet::read_from(&mut tls)? {
         Packet::Hello(h) => h,
         other => anyhow::bail!("expected Hello, got {:?}", other.msg_type()),
     };
-    tracing::info!(
-        "Client connected: {} ({}x{} @ {}fps)",
-        hello.client_name,
-        hello.max_width,
-        hello.max_height,
-        hello.max_fps
-    );
 
+    // Lazy Hardware Initialization: only spin up DXGI + D3D11 + Intel QSV MFT now!
+    let svc = active_service();
     let mut capturer = svc.create_capturer()?;
     let mon = capturer.primary_monitor()?;
-    let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "eman-host".into());
-    let server_info = Packet::ServerInfo(ServerInfoMsg {
+    Packet::ServerInfo(ServerInfoMsg {
         host_os: svc.host_os().into(),
-        host_name,
+        host_name: ctrl.security.host_config.host_name.clone(),
         monitors: vec![mon.clone()],
         codec: "h264".into(),
-    });
-    server_info.write_to(&mut stream)?;
+    })
+    .write_to(&mut tls)?;
 
     let target_w = hello.max_width.clamp(640, mon.width).min(1920);
     let target_h = hello.max_height.clamp(360, mon.height).min(1080);
@@ -153,8 +398,6 @@ fn handle_client(mut stream: TcpStream) -> Result<()> {
     )?;
 
     let queue = Arc::new(FrameDropQueue::new(2));
-    let running = Arc::new(AtomicBool::new(true));
-
     let q_cap = queue.clone();
     let r_cap = running.clone();
     let cap_thread = std::thread::spawn(move || {
@@ -184,56 +427,82 @@ fn handle_client(mut stream: TcpStream) -> Result<()> {
                 if q_cap.take_force_idr() {
                     let _ = encoder.force_keyframe();
                 }
-                match encoder.encode(frame) {
-                    Ok(pkts) => {
-                        for p in pkts {
-                            q_cap.push(p);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!("encode error: {e:?}");
+                if let Ok(pkts) = encoder.encode(frame) {
+                    for p in pkts {
+                        q_cap.push(p);
                     }
                 }
             }
         }
-    });
-
-    let mut writer_stream = stream.try_clone()?;
-    let q_write = queue.clone();
-    let r_write = running.clone();
-    let write_thread = std::thread::spawn(move || {
-        while r_write.load(Ordering::Relaxed) {
-            if let Some(pkt) = q_write.pop_timeout(Duration::from_millis(100)) {
-                let wire = Packet::VideoFrame {
-                    timestamp_us: pkt.timestamp_us,
-                    is_keyframe: pkt.is_keyframe,
-                    nal_data: pkt.annex_b_data,
-                };
-                if wire.write_to(&mut writer_stream).is_err() {
-                    r_write.store(false, Ordering::Relaxed);
-                    break;
-                }
-            }
-        }
+        // `capturer` and `encoder` drop here -> DXGI/D3D11/MFT released!
     });
 
     let mut input = svc.create_input_injector()?;
+    let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(20)));
+    let mut read_buf = [0u8; 4096];
+    let mut rx_acc = Vec::new();
+
     while running.load(Ordering::Relaxed) {
-        match Packet::read_from(&mut stream) {
-            Ok(Packet::RequestKeyframe) => queue.request_idr(),
-            Ok(Packet::MouseEvent(m)) => {
-                let _ = input.handle_mouse(m);
+        // 1. Drain outbound video frames
+        while let Some(pkt) = queue.pop_timeout(Duration::from_millis(2)) {
+            let wire = Packet::VideoFrame {
+                timestamp_us: pkt.timestamp_us,
+                is_keyframe: pkt.is_keyframe,
+                nal_data: pkt.annex_b_data,
+            };
+            if wire.write_to(&mut tls).is_err() {
+                running.store(false, Ordering::Relaxed);
+                break;
             }
-            Ok(Packet::KeyEvent(k)) => {
-                let _ = input.handle_key(k);
+        }
+
+        // 2. Non-blocking / short-timeout read for input & control packets
+        match tls.read(&mut read_buf) {
+            Ok(0) => {
+                running.store(false, Ordering::Relaxed);
+                break;
             }
-            Ok(Packet::TextEvent(t)) => {
-                let _ = input.handle_text(&t);
+            Ok(n) => {
+                rx_acc.extend_from_slice(&read_buf[..n]);
+                while rx_acc.len() >= eman_proto::HEADER_LEN {
+                    let plen = u32::from_be_bytes([
+                        rx_acc[5], rx_acc[6], rx_acc[7], rx_acc[8],
+                    ]) as usize;
+                    if plen > eman_proto::MAX_PAYLOAD_LEN {
+                        running.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                    let total = eman_proto::HEADER_LEN + plen;
+                    if rx_acc.len() < total {
+                        break;
+                    }
+                    let frame_bytes: Vec<u8> = rx_acc.drain(..total).collect();
+                    let mut cur = std::io::Cursor::new(frame_bytes);
+                    match Packet::read_from(&mut cur) {
+                        Ok(Packet::RequestKeyframe) => queue.request_idr(),
+                        Ok(Packet::MouseEvent(m)) => {
+                            let _ = input.handle_mouse(m);
+                        }
+                        Ok(Packet::KeyEvent(k)) => {
+                            let _ = input.handle_key(k);
+                        }
+                        Ok(Packet::TextEvent(t)) => {
+                            let _ = input.handle_text(&t);
+                        }
+                        Ok(Packet::Ping(ts)) => {
+                            let _ = Packet::Pong(ts).write_to(&mut tls);
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            running.store(false, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
             }
-            Ok(Packet::Ping(ts)) => {
-                let _ = Packet::Pong(ts).write_to(&mut stream);
-            }
-            Ok(_) => {}
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(_) => {
                 running.store(false, Ordering::Relaxed);
                 break;
@@ -242,11 +511,21 @@ fn handle_client(mut stream: TcpStream) -> Result<()> {
     }
 
     let _ = input.release_all_keys();
-    running.store(false, Ordering::Relaxed);
+    running.store(false, Ordering::SeqCst);
     queue.close();
     let _ = cap_thread.join();
-    let _ = write_thread.join();
-    tracing::info!("Client disconnected cleanly; all held keys released.");
+    {
+        let mut guard = ctrl.active_session.lock().unwrap();
+        if guard.as_ref().map(|s| s.device_id == device_id).unwrap_or(false) {
+            *guard = None;
+        }
+    }
+    if let Some(ref th) = *ctrl.tray_handle.lock().unwrap() {
+        th.notify_state_changed();
+    }
+    #[cfg(target_os = "windows")]
+    eman_win::trim_working_set();
+    tracing::info!("Session ended cleanly; hardware handles dropped and working set trimmed.");
     Ok(())
 }
 
@@ -266,21 +545,313 @@ fn main() -> Result<()> {
             .unwrap_or(150);
         return run_bench(count);
     }
+    if args.iter().any(|a| a == "--bench-lifecycle") {
+        return run_bench_lifecycle();
+    }
 
-    // STRICTLY bind to 127.0.0.1:7420 ONLY (NEVER 0.0.0.0 in Phase 1)
-    let addr = format!("127.0.0.1:{DEFAULT_PORT}");
-    let listener = TcpListener::bind(&addr)?;
-    tracing::info!("eman-host listening strictly on {addr} (USB Direct / loopback only)");
+    let loopback_only = args.iter().any(|a| a == "--loopback-only");
+    let no_tray = args.iter().any(|a| a == "--no-tray");
+    let data_dir = args
+        .iter()
+        .position(|a| a == "--data-dir")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
 
-    for conn in listener.incoming() {
-        match conn {
-            Ok(stream) => {
-                if let Err(e) = handle_client(stream) {
-                    tracing::warn!("Session ended: {e:?}");
+    let security = SecurityStore::load_or_init(data_dir)?;
+    let ctrl = HostController::new(security.clone());
+
+    let bind_addr = if loopback_only {
+        format!("127.0.0.1:{DEFAULT_PORT}")
+    } else {
+        format!("0.0.0.0:{DEFAULT_PORT}")
+    };
+
+    let _mdns = if !loopback_only {
+        match start_mdns_advertiser(
+            &security.host_config.host_id,
+            &security.host_config.host_name,
+            active_service().host_os(),
+            DEFAULT_PORT,
+        ) {
+            Ok(d) => {
+                tracing::info!("mDNS broadcasting _eman._tcp.local. on port {DEFAULT_PORT}");
+                Some(d)
+            }
+            Err(e) => {
+                tracing::warn!("mDNS advertiser failed: {e:?}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let listener = TcpListener::bind(&bind_addr)?;
+    listener.set_nonblocking(true)?;
+    tracing::info!(
+        "eman-host TLS 1.3 listening on {bind_addr} (cert_sha256={})",
+        security.cert_sha256
+    );
+
+    let ctrl_net = ctrl.clone();
+    let net_thread = std::thread::spawn(move || {
+        while !ctrl_net.quit_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let c = ctrl_net.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = handle_tls_client(stream, c) {
+                            tracing::debug!("TLS client ended: {e:?}");
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    tracing::error!("Accept error: {e:?}");
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            Err(e) => tracing::error!("Accept error: {e:?}"),
+        }
+    });
+
+    #[cfg(target_os = "windows")]
+    if !no_tray {
+        let ctrl_tray = ctrl.clone();
+        eman_win::tray::run_tray_loop(security, DEFAULT_PORT, ctrl.clone(), |handle| {
+            *ctrl_tray.tray_handle.lock().unwrap() = Some(handle);
+        });
+        ctrl.quit_flag.store(true, Ordering::SeqCst);
+    }
+
+    let _ = net_thread.join();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eman_proto::{AuthRequestMsg, HelloMsg, KeyAction, KeyEventMsg, PairRequestMsg};
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct PinnedSha256Verifier {
+        expected_sha256: String,
+    }
+
+    impl ServerCertVerifier for PinnedSha256Verifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+            let actual = eman_core::security::sha256_hex(end_entity.as_ref());
+            if actual == self.expected_sha256 {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("cert_sha256 mismatch".into()))
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
         }
     }
-    Ok(())
+
+    fn connect_pinned_tls(addr: &str, expected_sha256: &str) -> StreamOwned<ClientConnection, TcpStream> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedSha256Verifier {
+                expected_sha256: expected_sha256.to_string(),
+            }))
+            .with_no_client_auth();
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let conn = ClientConnection::new(Arc::new(cfg), server_name).unwrap();
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        StreamOwned::new(conn, tcp)
+    }
+
+    #[test]
+    fn test_tls_e2e_security_gates_and_kill_switch() {
+        let tmp_dir = std::env::temp_dir().join(format!("eman_e2e_{}", uuid::Uuid::new_v4()));
+        let sec = SecurityStore::load_or_init(Some(tmp_dir.clone())).unwrap();
+        let ctrl = HostController::new(sec.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let addr = format!("127.0.0.1:{port}");
+
+        let ctrl_srv = ctrl.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let c = ctrl_srv.clone();
+                std::thread::spawn(move || {
+                    let _ = handle_tls_client(stream, c);
+                });
+            }
+        });
+
+        // (a) Unauthenticated Hello rejected 100% of the time
+        {
+            let mut cli = connect_pinned_tls(&addr, &sec.cert_sha256);
+            Packet::Hello(HelloMsg {
+                client_name: "Rogue".into(),
+                max_width: 1280,
+                max_height: 720,
+                max_fps: 60,
+            })
+            .write_to(&mut cli)
+            .unwrap();
+            assert!(Packet::read_from(&mut cli).is_err());
+        }
+
+        // (b) Wrong PIN rejected; 5 failed attempts burn PIN
+        let (pin, _) = sec.start_pairing_window();
+        {
+            let mut cli = connect_pinned_tls(&addr, &sec.cert_sha256);
+            for _ in 0..5 {
+                Packet::PairRequest(PairRequestMsg {
+                    pin: "000000".into(),
+                    device_id: "dev-1".into(),
+                    device_name: "TestPhone".into(),
+                })
+                .write_to(&mut cli)
+                .unwrap();
+                let resp = Packet::read_from(&mut cli).unwrap();
+                assert!(matches!(resp, Packet::PairResponse(r) if !r.ok));
+            }
+            // Even the real PIN now fails because 5 failures burned it
+            Packet::PairRequest(PairRequestMsg {
+                pin: pin.clone(),
+                device_id: "dev-1".into(),
+                device_name: "TestPhone".into(),
+            })
+            .write_to(&mut cli)
+            .unwrap();
+            let resp = Packet::read_from(&mut cli).unwrap();
+            assert!(matches!(resp, Packet::PairResponse(r) if !r.ok));
+        }
+
+        // (c) Valid PIN pairing -> hashed token stored -> AuthRequest -> ServerInfo -> live H.264 VideoFrame -> (e) Kill-Switch < 100ms
+        let (pin2, _) = sec.start_pairing_window();
+        let mut cli = connect_pinned_tls(&addr, &sec.cert_sha256);
+        Packet::PairRequest(PairRequestMsg {
+            pin: pin2,
+            device_id: "dev-1".into(),
+            device_name: "TestPhone".into(),
+        })
+        .write_to(&mut cli)
+        .unwrap();
+        let token = match Packet::read_from(&mut cli).unwrap() {
+            Packet::PairResponse(r) => {
+                assert!(r.ok);
+                r.device_token.unwrap()
+            }
+            _ => panic!("expected PairResponse"),
+        };
+
+        // Verify paired_devices.json stores ONLY sha256(token), never plaintext
+        let json_on_disk = std::fs::read_to_string(tmp_dir.join("paired_devices.json")).unwrap();
+        assert!(!json_on_disk.contains(&token));
+        assert!(json_on_disk.contains(&eman_core::security::sha256_hex(token.as_bytes())));
+
+        Packet::AuthRequest(AuthRequestMsg {
+            device_id: "dev-1".into(),
+            device_token: token.clone(),
+        })
+        .write_to(&mut cli)
+        .unwrap();
+        assert!(matches!(
+            Packet::read_from(&mut cli).unwrap(),
+            Packet::AuthResponse(r) if r.ok
+        ));
+
+        Packet::Hello(HelloMsg {
+            client_name: "TestPhone".into(),
+            max_width: 1280,
+            max_height: 720,
+            max_fps: 60,
+        })
+        .write_to(&mut cli)
+        .unwrap();
+        assert!(matches!(Packet::read_from(&mut cli).unwrap(), Packet::ServerInfo(_)));
+        Packet::RequestKeyframe.write_to(&mut cli).unwrap();
+
+        let mut got_idr = false;
+        for _ in 0..30 {
+            if let Ok(Packet::VideoFrame { is_keyframe, nal_data, .. }) = Packet::read_from(&mut cli) {
+                if is_keyframe {
+                    let (sps, pps, idr) = count_annex_b_nals(&nal_data);
+                    assert!(sps > 0 && pps > 0 && idr > 0);
+                    got_idr = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_idr, "did not receive live IDR VideoFrame");
+
+        // (e) Kill-Switch severs active stream in < 100 ms
+        let ks_dur = ctrl.kill_active_session().expect("active session must exist");
+        let ks_ms = ks_dur.as_secs_f64() * 1000.0;
+        println!("Kill-Switch latency: {ks_ms:.3} ms");
+        assert!(ks_ms < 100.0);
+
+        // (d) Revoking device rejects subsequent AuthRequest
+        assert!(sec.revoke_device("dev-1"));
+        let mut cli2 = connect_pinned_tls(&addr, &sec.cert_sha256);
+        Packet::AuthRequest(AuthRequestMsg {
+            device_id: "dev-1".into(),
+            device_token: token,
+        })
+        .write_to(&mut cli2)
+        .unwrap();
+        assert!(matches!(
+            Packet::read_from(&mut cli2).unwrap(),
+            Packet::AuthResponse(r) if !r.ok
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

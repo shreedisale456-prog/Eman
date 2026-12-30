@@ -1,8 +1,8 @@
-# One-command USB Direct launcher for eman (Phase 1)
+# One-command USB Direct launcher for eman (Phase 2)
 $ErrorActionPreference = "Stop"
 
 $AdbPath = "C:\Users\LENOVO\AppData\Local\Android\Sdk\platform-tools\adb.exe"
-$ApkPath = "G:\eman\artifacts\phase1\app-debug.apk"
+$ApkPath = "G:\eman\artifacts\phase2\app-debug.apk"
 $HostExe = "G:\eman\target\release\eman-host.exe"
 
 if (-not (Test-Path $AdbPath)) {
@@ -33,5 +33,5 @@ Write-Host "[3/4] Forwarding tcp:7420 via adb reverse..."
 & $AdbPath reverse tcp:7420 tcp:7420
 if ($LASTEXITCODE -ne 0) { throw "adb reverse failed" }
 
-Write-Host "[4/4] Starting eman-host.exe (127.0.0.1:7420)..."
+Write-Host "[4/4] Starting eman-host.exe (TLS 1.3 + Tray + mDNS)..."
 & $HostExe

@@ -35,6 +35,10 @@ pub enum ProtoError {
 pub enum MsgType {
     Hello = 0x01,
     ServerInfo = 0x02,
+    PairRequest = 0x03,
+    PairResponse = 0x04,
+    AuthRequest = 0x05,
+    AuthResponse = 0x06,
     VideoFrame = 0x10,
     RequestKeyframe = 0x11,
     MouseEvent = 0x20,
@@ -51,6 +55,10 @@ impl TryFrom<u8> for MsgType {
         match value {
             0x01 => Ok(Self::Hello),
             0x02 => Ok(Self::ServerInfo),
+            0x03 => Ok(Self::PairRequest),
+            0x04 => Ok(Self::PairResponse),
+            0x05 => Ok(Self::AuthRequest),
+            0x06 => Ok(Self::AuthResponse),
             0x10 => Ok(Self::VideoFrame),
             0x11 => Ok(Self::RequestKeyframe),
             0x20 => Ok(Self::MouseEvent),
@@ -175,10 +183,42 @@ pub struct KeyEventMsg {
     pub modifiers: u8,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairRequestMsg {
+    pub pin: String,
+    pub device_id: String,
+    pub device_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairResponseMsg {
+    pub ok: bool,
+    pub device_token: Option<String>,
+    pub host_id: Option<String>,
+    pub host_name: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthRequestMsg {
+    pub device_id: String,
+    pub device_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthResponseMsg {
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Packet {
     Hello(HelloMsg),
     ServerInfo(ServerInfoMsg),
+    PairRequest(PairRequestMsg),
+    PairResponse(PairResponseMsg),
+    AuthRequest(AuthRequestMsg),
+    AuthResponse(AuthResponseMsg),
     VideoFrame {
         timestamp_us: u64,
         is_keyframe: bool,
@@ -197,6 +237,10 @@ impl Packet {
         match self {
             Self::Hello(_) => MsgType::Hello,
             Self::ServerInfo(_) => MsgType::ServerInfo,
+            Self::PairRequest(_) => MsgType::PairRequest,
+            Self::PairResponse(_) => MsgType::PairResponse,
+            Self::AuthRequest(_) => MsgType::AuthRequest,
+            Self::AuthResponse(_) => MsgType::AuthResponse,
             Self::VideoFrame { .. } => MsgType::VideoFrame,
             Self::RequestKeyframe => MsgType::RequestKeyframe,
             Self::MouseEvent(_) => MsgType::MouseEvent,
@@ -211,6 +255,10 @@ impl Packet {
         match self {
             Self::Hello(h) => Ok(serde_json::to_vec(h)?),
             Self::ServerInfo(s) => Ok(serde_json::to_vec(s)?),
+            Self::PairRequest(p) => Ok(serde_json::to_vec(p)?),
+            Self::PairResponse(p) => Ok(serde_json::to_vec(p)?),
+            Self::AuthRequest(a) => Ok(serde_json::to_vec(a)?),
+            Self::AuthResponse(a) => Ok(serde_json::to_vec(a)?),
             Self::VideoFrame {
                 timestamp_us,
                 is_keyframe,
@@ -270,6 +318,10 @@ impl Packet {
         match msg_type {
             MsgType::Hello => Ok(Self::Hello(serde_json::from_slice(payload)?)),
             MsgType::ServerInfo => Ok(Self::ServerInfo(serde_json::from_slice(payload)?)),
+            MsgType::PairRequest => Ok(Self::PairRequest(serde_json::from_slice(payload)?)),
+            MsgType::PairResponse => Ok(Self::PairResponse(serde_json::from_slice(payload)?)),
+            MsgType::AuthRequest => Ok(Self::AuthRequest(serde_json::from_slice(payload)?)),
+            MsgType::AuthResponse => Ok(Self::AuthResponse(serde_json::from_slice(payload)?)),
             MsgType::VideoFrame => {
                 if payload.len() < 9 {
                     return Err(ProtoError::InvalidPayloadLen("VideoFrame", 9, payload.len()));
@@ -428,6 +480,37 @@ mod tests {
 
         assert_eq!(round_trip(Packet::Ping(999_001)), Packet::Ping(999_001));
         assert_eq!(round_trip(Packet::Pong(999_001)), Packet::Pong(999_001));
+    }
+
+    #[test]
+    fn test_pair_and_auth_round_trip() {
+        let preq = Packet::PairRequest(PairRequestMsg {
+            pin: "123456".into(),
+            device_id: "11111111-2222-4333-8444-555555555555".into(),
+            device_name: "Pixel 8".into(),
+        });
+        assert_eq!(round_trip(preq.clone()), preq);
+
+        let presp = Packet::PairResponse(PairResponseMsg {
+            ok: true,
+            device_token: Some("a".repeat(64)),
+            host_id: Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into()),
+            host_name: Some("DESKTOP-WIN10".into()),
+            error: None,
+        });
+        assert_eq!(round_trip(presp.clone()), presp);
+
+        let areq = Packet::AuthRequest(AuthRequestMsg {
+            device_id: "11111111-2222-4333-8444-555555555555".into(),
+            device_token: "b".repeat(64),
+        });
+        assert_eq!(round_trip(areq.clone()), areq);
+
+        let aresp = Packet::AuthResponse(AuthResponseMsg {
+            ok: false,
+            error: Some("host_busy".into()),
+        });
+        assert_eq!(round_trip(aresp.clone()), aresp);
     }
 
     #[test]

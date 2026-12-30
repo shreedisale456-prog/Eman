@@ -1,3 +1,5 @@
+pub mod security;
+
 use anyhow::Result;
 use eman_proto::{KeyEventMsg, MonitorInfo, MouseEventMsg};
 use std::collections::VecDeque;
