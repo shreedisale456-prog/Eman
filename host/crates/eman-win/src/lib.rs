@@ -121,6 +121,9 @@ impl HostService for WinHostService {
     fn create_input_injector(&self) -> Result<Box<dyn InputInjector>> {
         anyhow::bail!("WinHostService is only supported on Windows")
     }
+    fn create_mirror_viewer(&self, _info: &MobileInfoMsg) -> Result<Box<dyn MirrorViewer>> {
+        anyhow::bail!("WinHostService is only supported on Windows")
+    }
     fn host_os(&self) -> &'static str {
         "windows"
     }
