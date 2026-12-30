@@ -18,3 +18,7 @@ android/.idea/
 .DS_Store
 Thumbs.db
 *.log
+
+# Explainer video dependencies / cache
+explainer-video/node_modules/
+explainer-video/.hyperframes/

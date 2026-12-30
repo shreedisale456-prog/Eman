@@ -13,6 +13,8 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
@@ -191,6 +193,7 @@ fun EmanApp() {
     }
 
     // Real-time NsdManager (_eman._tcp.) LAN discovery
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     DisposableEffect(Unit) {
         val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
         val listener = object : NsdManager.DiscoveryListener {
@@ -204,7 +207,9 @@ fun EmanApp() {
                         val hostId = attrs["host_id"]?.toString(Charsets.UTF_8) ?: si.serviceName
                         val hostName = attrs["host_name"]?.toString(Charsets.UTF_8) ?: si.serviceName
                         val hostOs = attrs["host_os"]?.toString(Charsets.UTF_8) ?: "windows"
-                        discoveredMap = discoveredMap + (hostId to DiscoveredHost(hostId, hostName, hostOs, ip, si.port))
+                        mainHandler.post {
+                            discoveredMap = discoveredMap + (hostId to DiscoveredHost(hostId, hostName, hostOs, ip, si.port))
+                        }
                     }
                 })
             }
@@ -223,32 +228,47 @@ fun EmanApp() {
             candidateAddrs = addrs,
             deviceId = store.getOrCreateDeviceId(),
             onConnected = { info ->
-                reconnectingText = null
-                serverInfo = info
-                connected = true
+                mainHandler.post {
+                    bannerMsg = null
+                    reconnectingText = null
+                    serverInfo = info
+                    connected = true
+                }
             },
             onReconnecting = { msg ->
-                modifierBar.releaseAll()
-                reconnectingText = msg
+                mainHandler.post {
+                    modifierBar.releaseAll()
+                    reconnectingText = msg
+                }
             },
-            onServerInfoUpdated = { info -> serverInfo = info },
+            onServerInfoUpdated = { info ->
+                mainHandler.post {
+                    serverInfo = info
+                }
+            },
             onClipboardFromPc = { text ->
-                modifierBar.recordRemoteClipboard(text)
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("eman", text))
-                Toast.makeText(context, "Clipboard synced from PC", Toast.LENGTH_SHORT).show()
+                mainHandler.post {
+                    modifierBar.recordRemoteClipboard(text)
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("eman", text))
+                    Toast.makeText(context, "Clipboard synced from PC", Toast.LENGTH_SHORT).show()
+                }
             },
             onDisconnected = { reason ->
-                modifierBar.releaseAll()
-                reconnectingText = null
-                connected = false
-                sessionHolder.value = null
-                bannerMsg = reason
+                mainHandler.post {
+                    modifierBar.releaseAll()
+                    reconnectingText = null
+                    connected = false
+                    sessionHolder.value = null
+                    bannerMsg = reason
+                }
             },
             onTelemetry = { fps, rtt, mbps ->
-                fpsText = "$fps fps"
-                rttText = "$rtt ms"
-                bitrateText = String.format("%.1f Mbps", mbps)
+                mainHandler.post {
+                    fpsText = "$fps fps"
+                    rttText = "$rtt ms"
+                    bitrateText = String.format("%.1f Mbps", mbps)
+                }
             }
         )
         sessionHolder.value = sess
