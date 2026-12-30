@@ -52,8 +52,71 @@ pub struct EncodedPacket {
     pub annex_b_data: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub id: u32,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub primary: bool,
+}
+
+impl Default for MonitorRect {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            primary: true,
+        }
+    }
+}
+
+/// SHA-256 anti-echo guard for bidirectional clipboard sync.
+#[derive(Default)]
+pub struct ClipboardAntiEcho {
+    last_remote_hash: Mutex<Option<String>>,
+}
+
+impl ClipboardAntiEcho {
+    pub fn record_remote(&self, text: &str) {
+        let h = security::sha256_hex(text.as_bytes());
+        *self.last_remote_hash.lock().unwrap() = Some(h);
+    }
+
+    /// Returns true if `local_text` should be sent to remote (does NOT match last remote hash).
+    pub fn should_send_local(&self, local_text: &str) -> bool {
+        if local_text.len() > eman_proto::MAX_CLIPBOARD_LEN {
+            return false;
+        }
+        let h = security::sha256_hex(local_text.as_bytes());
+        let guard = self.last_remote_hash.lock().unwrap();
+        guard.as_deref() != Some(h.as_str())
+    }
+}
+
 pub trait ScreenCapturer: Send {
     fn primary_monitor(&self) -> Result<MonitorInfo>;
+    fn monitors(&self) -> Result<Vec<MonitorInfo>> {
+        Ok(vec![self.primary_monitor()?])
+    }
+    fn active_monitor_rect(&self) -> Result<MonitorRect> {
+        let m = self.primary_monitor()?;
+        Ok(MonitorRect {
+            id: m.id,
+            left: 0,
+            top: 0,
+            width: m.width as i32,
+            height: m.height as i32,
+            primary: m.primary,
+        })
+    }
+    fn switch_monitor(&mut self, _monitor_id: u32) -> Result<bool> {
+        Ok(false)
+    }
     /// Capture next frame up to `timeout_ms`. Returns `Ok(None)` on timeout (no new frame).
     fn capture_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>>;
 }
@@ -66,6 +129,7 @@ pub trait VideoEncoder: Send {
 }
 
 pub trait InputInjector: Send {
+    fn set_active_monitor_rect(&mut self, _rect: MonitorRect) {}
     fn handle_mouse(&mut self, event: MouseEventMsg) -> Result<()>;
     fn handle_key(&mut self, event: KeyEventMsg) -> Result<()>;
     fn handle_text(&mut self, text: &str) -> Result<()>;
@@ -250,5 +314,15 @@ mod tests {
         assert!(ctrl.current_interval() >= Duration::from_millis(300));
         let _ = ctrl.should_emit(true);
         assert!(ctrl.current_interval() <= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn test_clipboard_anti_echo_guard() {
+        let guard = ClipboardAntiEcho::default();
+        assert!(guard.should_send_local("hello"));
+        guard.record_remote("from_android");
+        assert!(!guard.should_send_local("from_android"));
+        assert!(guard.should_send_local("new_pc_copy"));
+        assert!(!guard.should_send_local(&"x".repeat(eman_proto::MAX_CLIPBOARD_LEN + 1)));
     }
 }

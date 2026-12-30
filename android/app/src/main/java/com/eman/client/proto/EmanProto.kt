@@ -15,6 +15,7 @@ object EmanProto {
     const val VERSION: Byte = 1
     const val HEADER_LEN = 9
     const val MAX_PAYLOAD_LEN = 8 * 1024 * 1024
+    const val MAX_CLIPBOARD_LEN = 65_536
     const val DEFAULT_PORT = 7420
 
     object MsgType {
@@ -26,9 +27,11 @@ object EmanProto {
         const val AUTH_RESPONSE: Byte = 0x06
         const val VIDEO_FRAME: Byte = 0x10
         const val REQUEST_KEYFRAME: Byte = 0x11
+        const val SWITCH_MONITOR: Byte = 0x12
         const val MOUSE_EVENT: Byte = 0x20
         const val KEY_EVENT: Byte = 0x21
         const val TEXT_EVENT: Byte = 0x22
+        const val CLIPBOARD_SYNC: Byte = 0x23
         const val PING: Byte = 0x30
         const val PONG: Byte = 0x31
     }
@@ -105,7 +108,8 @@ object EmanProto {
             val hostOs: String,
             val hostName: String,
             val monitors: List<MonitorInfo>,
-            val codec: String
+            val codec: String,
+            val activeMonitorId: Int = 0
         ) : Packet()
 
         data class PairRequest(
@@ -139,6 +143,7 @@ object EmanProto {
         ) : Packet()
 
         data object RequestKeyframe : Packet()
+        data class SwitchMonitor(val monitorId: Int) : Packet()
 
         data class MouseEvent(
             val action: Byte,
@@ -156,6 +161,7 @@ object EmanProto {
         ) : Packet()
 
         data class TextEvent(val text: String) : Packet()
+        data class ClipboardSync(val text: String) : Packet()
         data class Ping(val timestampUs: Long) : Packet()
         data class Pong(val timestampUs: Long) : Packet()
     }
@@ -185,6 +191,7 @@ object EmanProto {
                     put("host_os", packet.hostOs)
                     put("host_name", packet.hostName)
                     put("monitors", arr)
+                    put("active_monitor_id", packet.activeMonitorId)
                     put("codec", packet.codec)
                 }
                 MsgType.SERVER_INFO to json.toString().toByteArray(Charsets.UTF_8)
@@ -229,6 +236,10 @@ object EmanProto {
                 MsgType.VIDEO_FRAME to buf.array()
             }
             is Packet.RequestKeyframe -> MsgType.REQUEST_KEYFRAME to ByteArray(0)
+            is Packet.SwitchMonitor -> {
+                val buf = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(packet.monitorId)
+                MsgType.SWITCH_MONITOR to buf.array()
+            }
             is Packet.MouseEvent -> {
                 val buf = ByteBuffer.allocate(14).order(ByteOrder.BIG_ENDIAN)
                 buf.put(packet.action)
@@ -247,6 +258,11 @@ object EmanProto {
                 MsgType.KEY_EVENT to buf.array()
             }
             is Packet.TextEvent -> MsgType.TEXT_EVENT to packet.text.toByteArray(Charsets.UTF_8)
+            is Packet.ClipboardSync -> {
+                val bytes = packet.text.toByteArray(Charsets.UTF_8)
+                require(bytes.size <= MAX_CLIPBOARD_LEN) { "ClipboardSync exceeds 64 KB cap" }
+                MsgType.CLIPBOARD_SYNC to bytes
+            }
             is Packet.Ping -> {
                 val buf = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(packet.timestampUs)
                 MsgType.PING to buf.array()
@@ -320,7 +336,8 @@ object EmanProto {
                     hostOs = j.getString("host_os"),
                     hostName = j.getString("host_name"),
                     monitors = mons,
-                    codec = j.getString("codec")
+                    codec = j.getString("codec"),
+                    activeMonitorId = j.optInt("active_monitor_id", 0)
                 )
             }
             MsgType.PAIR_REQUEST -> {
@@ -365,6 +382,10 @@ object EmanProto {
                 Packet.VideoFrame(ts, (flags and 0x01) != 0, nal)
             }
             MsgType.REQUEST_KEYFRAME -> Packet.RequestKeyframe
+            MsgType.SWITCH_MONITOR -> {
+                require(payload.size == 4) { "SwitchMonitor must be 4 bytes" }
+                Packet.SwitchMonitor(ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN).int)
+            }
             MsgType.MOUSE_EVENT -> {
                 require(payload.size == 14) { "MouseEvent must be 14 bytes" }
                 val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
@@ -387,6 +408,10 @@ object EmanProto {
                 )
             }
             MsgType.TEXT_EVENT -> Packet.TextEvent(String(payload, Charsets.UTF_8))
+            MsgType.CLIPBOARD_SYNC -> {
+                require(payload.size <= MAX_CLIPBOARD_LEN) { "ClipboardSync exceeds 64 KB cap" }
+                Packet.ClipboardSync(String(payload, Charsets.UTF_8))
+            }
             MsgType.PING -> {
                 require(payload.size == 8) { "Ping must be 8 bytes" }
                 Packet.Ping(ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN).long)

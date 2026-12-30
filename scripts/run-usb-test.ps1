@@ -1,8 +1,8 @@
-# One-command USB Direct launcher for eman (Phase 2)
+# One-command USB Direct launcher for eman (Phase 3)
 $ErrorActionPreference = "Stop"
 
 $AdbPath = "C:\Users\LENOVO\AppData\Local\Android\Sdk\platform-tools\adb.exe"
-$ApkPath = "G:\eman\artifacts\phase2\app-debug.apk"
+$ApkPath = "G:\eman\artifacts\phase3\app-debug.apk"
 $HostExe = "G:\eman\target\release\eman-host.exe"
 
 if (-not (Test-Path $AdbPath)) {

@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
 use eman_core::{
-    CapturedFrame, EncodedPacket, EncoderConfig, HostService, InputInjector, ScreenCapturer,
-    VideoEncoder,
+    CapturedFrame, EncodedPacket, EncoderConfig, HostService, InputInjector, MonitorRect,
+    ScreenCapturer, VideoEncoder,
 };
 use eman_proto::{KeyEventMsg, MonitorInfo, MouseEventMsg};
 
@@ -39,6 +39,14 @@ impl ScreenCapturer for MacCapturerStub {
         bail!("eman-mac ScreenCapturer is a Phase 4 stub (ScreenCaptureKit)")
     }
 
+    fn monitors(&self) -> Result<Vec<MonitorInfo>> {
+        bail!("eman-mac ScreenCapturer is a Phase 4 stub (ScreenCaptureKit)")
+    }
+
+    fn switch_monitor(&mut self, _monitor_id: u32) -> Result<bool> {
+        bail!("eman-mac ScreenCapturer is a Phase 4 stub (ScreenCaptureKit)")
+    }
+
     fn capture_frame(&mut self, _timeout_ms: u32) -> Result<Option<CapturedFrame>> {
         bail!("eman-mac ScreenCapturer is a Phase 4 stub (ScreenCaptureKit)")
     }
@@ -69,6 +77,8 @@ impl VideoEncoder for MacEncoderStub {
 pub struct MacInputStub;
 
 impl InputInjector for MacInputStub {
+    fn set_active_monitor_rect(&mut self, _rect: MonitorRect) {}
+
     fn handle_mouse(&mut self, _event: MouseEventMsg) -> Result<()> {
         bail!("eman-mac InputInjector is a Phase 4 stub (CGEvent)")
     }

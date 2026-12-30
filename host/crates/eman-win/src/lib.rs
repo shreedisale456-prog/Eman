@@ -1,6 +1,8 @@
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
+pub mod clipboard;
+#[cfg(windows)]
 mod encoder;
 #[cfg(windows)]
 mod input;

@@ -31,7 +31,7 @@ class EmanProtoTest {
     }
 
     @Test
-    fun testPairAndAuthWireFramingParity() {
+    fun testPairAndAuthAndPhase3WireFramingParity() {
         val preq = EmanProto.Packet.PairRequest("123456", "dev-uuid-1", "Pixel 8")
         assertEquals(preq, roundTrip(preq))
 
@@ -50,6 +50,29 @@ class EmanProtoTest {
         val aresp = EmanProto.Packet.AuthResponse(ok = false, error = "host_busy")
         assertFalse((roundTrip(aresp) as EmanProto.Packet.AuthResponse).ok)
         assertEquals(aresp, roundTrip(aresp))
+
+        val info = EmanProto.Packet.ServerInfo(
+            hostOs = "windows",
+            hostName = "PC",
+            monitors = listOf(EmanProto.Packet.MonitorInfo(0, 1920, 1080, true)),
+            codec = "h264",
+            activeMonitorId = 0
+        )
+        assertEquals(info, roundTrip(info))
+
+        val sw = EmanProto.Packet.SwitchMonitor(1)
+        assertEquals(sw, roundTrip(sw))
+
+        val cb = EmanProto.Packet.ClipboardSync("hello clipboard")
+        assertEquals(cb, roundTrip(cb))
+
+        var threwCb = false
+        try {
+            EmanProto.encodeFrame(EmanProto.Packet.ClipboardSync("x".repeat(EmanProto.MAX_CLIPBOARD_LEN + 1)))
+        } catch (_: Exception) {
+            threwCb = true
+        }
+        assertTrue(threwCb)
     }
 
     @Test
@@ -72,7 +95,6 @@ class EmanProtoTest {
         assertEquals("482910", parsed.pin)
         assertEquals(2, parsed.addrs.size)
 
-        // Reject missing or malformed cert_sha256
         var threw = false
         try {
             EmanProto.parseQrPayload("""{"v":1,"host_id":"h","host_name":"PC","addrs":[],"port":7420,"cert_sha256":"bad","pin":"123456"}""")
@@ -115,10 +137,8 @@ class EmanProtoTest {
             override fun getBasicConstraints(): Int = -1
         }
 
-        // Match passes
         PinnedSha256TrustManager(expectedHash).checkServerTrusted(arrayOf(fakeCert), "ECDHE_ECDSA")
 
-        // Mismatch throws CertificateException
         var rejected = false
         try {
             PinnedSha256TrustManager("f".repeat(64)).checkServerTrusted(arrayOf(fakeCert), "ECDHE_ECDSA")

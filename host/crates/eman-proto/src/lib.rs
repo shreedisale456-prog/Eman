@@ -6,6 +6,7 @@ pub const MAGIC: [u8; 2] = [0x45, 0x4D]; // "EM"
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 9;
 pub const MAX_PAYLOAD_LEN: usize = 8 * 1024 * 1024; // 8 MB OOM guard
+pub const MAX_CLIPBOARD_LEN: usize = 65_536; // 64 KB hard safety cap
 pub const DEFAULT_PORT: u16 = 7420;
 
 #[derive(Debug, Error)]
@@ -41,9 +42,11 @@ pub enum MsgType {
     AuthResponse = 0x06,
     VideoFrame = 0x10,
     RequestKeyframe = 0x11,
+    SwitchMonitor = 0x12,
     MouseEvent = 0x20,
     KeyEvent = 0x21,
     TextEvent = 0x22,
+    ClipboardSync = 0x23,
     Ping = 0x30,
     Pong = 0x31,
 }
@@ -61,9 +64,11 @@ impl TryFrom<u8> for MsgType {
             0x06 => Ok(Self::AuthResponse),
             0x10 => Ok(Self::VideoFrame),
             0x11 => Ok(Self::RequestKeyframe),
+            0x12 => Ok(Self::SwitchMonitor),
             0x20 => Ok(Self::MouseEvent),
             0x21 => Ok(Self::KeyEvent),
             0x22 => Ok(Self::TextEvent),
+            0x23 => Ok(Self::ClipboardSync),
             0x30 => Ok(Self::Ping),
             0x31 => Ok(Self::Pong),
             other => Err(ProtoError::UnknownMsgType(other)),
@@ -92,6 +97,8 @@ pub struct ServerInfoMsg {
     pub host_os: String,
     pub host_name: String,
     pub monitors: Vec<MonitorInfo>,
+    #[serde(default)]
+    pub active_monitor_id: u32,
     pub codec: String,
 }
 
@@ -225,9 +232,11 @@ pub enum Packet {
         nal_data: Vec<u8>,
     },
     RequestKeyframe,
+    SwitchMonitor(u32),
     MouseEvent(MouseEventMsg),
     KeyEvent(KeyEventMsg),
     TextEvent(String),
+    ClipboardSync(String),
     Ping(u64),
     Pong(u64),
 }
@@ -243,9 +252,11 @@ impl Packet {
             Self::AuthResponse(_) => MsgType::AuthResponse,
             Self::VideoFrame { .. } => MsgType::VideoFrame,
             Self::RequestKeyframe => MsgType::RequestKeyframe,
+            Self::SwitchMonitor(_) => MsgType::SwitchMonitor,
             Self::MouseEvent(_) => MsgType::MouseEvent,
             Self::KeyEvent(_) => MsgType::KeyEvent,
             Self::TextEvent(_) => MsgType::TextEvent,
+            Self::ClipboardSync(_) => MsgType::ClipboardSync,
             Self::Ping(_) => MsgType::Ping,
             Self::Pong(_) => MsgType::Pong,
         }
@@ -271,6 +282,7 @@ impl Packet {
                 Ok(buf)
             }
             Self::RequestKeyframe => Ok(Vec::new()),
+            Self::SwitchMonitor(id) => Ok(id.to_be_bytes().to_vec()),
             Self::MouseEvent(m) => {
                 let mut buf = Vec::with_capacity(14);
                 buf.push(m.action as u8);
@@ -289,6 +301,12 @@ impl Packet {
                 Ok(buf)
             }
             Self::TextEvent(t) => Ok(t.as_bytes().to_vec()),
+            Self::ClipboardSync(c) => {
+                if c.len() > MAX_CLIPBOARD_LEN {
+                    return Err(ProtoError::PayloadTooLarge(c.len()));
+                }
+                Ok(c.as_bytes().to_vec())
+            }
             Self::Ping(ts) | Self::Pong(ts) => Ok(ts.to_be_bytes().to_vec()),
         }
     }
@@ -345,6 +363,18 @@ impl Packet {
                 }
                 Ok(Self::RequestKeyframe)
             }
+            MsgType::SwitchMonitor => {
+                if payload.len() != 4 {
+                    return Err(ProtoError::InvalidPayloadLen(
+                        "SwitchMonitor",
+                        4,
+                        payload.len(),
+                    ));
+                }
+                Ok(Self::SwitchMonitor(u32::from_be_bytes(
+                    payload.try_into().unwrap(),
+                )))
+            }
             MsgType::MouseEvent => {
                 if payload.len() != 14 {
                     return Err(ProtoError::InvalidPayloadLen("MouseEvent", 14, payload.len()));
@@ -371,6 +401,13 @@ impl Packet {
             MsgType::TextEvent => {
                 let s = String::from_utf8(payload.to_vec())?;
                 Ok(Self::TextEvent(s))
+            }
+            MsgType::ClipboardSync => {
+                if payload.len() > MAX_CLIPBOARD_LEN {
+                    return Err(ProtoError::PayloadTooLarge(payload.len()));
+                }
+                let s = String::from_utf8(payload.to_vec())?;
+                Ok(Self::ClipboardSync(s))
             }
             MsgType::Ping => {
                 if payload.len() != 8 {
@@ -439,6 +476,7 @@ mod tests {
                 height: 1080,
                 primary: true,
             }],
+            active_monitor_id: 0,
             codec: "h264".into(),
         });
         assert_eq!(round_trip(info.clone()), info);
@@ -511,6 +549,22 @@ mod tests {
             error: Some("host_busy".into()),
         });
         assert_eq!(round_trip(aresp.clone()), aresp);
+    }
+
+    #[test]
+    fn test_switch_monitor_and_clipboard_sync() {
+        let sw = Packet::SwitchMonitor(1);
+        assert_eq!(round_trip(sw.clone()), sw);
+
+        let cb = Packet::ClipboardSync("Synced text from PC 📋".into());
+        assert_eq!(round_trip(cb.clone()), cb);
+
+        // 64 KB cap rejection
+        let oversized = "x".repeat(MAX_CLIPBOARD_LEN + 1);
+        assert!(matches!(
+            Packet::ClipboardSync(oversized).encode_frame(),
+            Err(ProtoError::PayloadTooLarge(_))
+        ));
     }
 
     #[test]

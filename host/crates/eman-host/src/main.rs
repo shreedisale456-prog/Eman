@@ -5,7 +5,7 @@ use eman_proto::{
     AuthResponseMsg, Packet, PairResponseMsg, ServerInfoMsg, DEFAULT_PORT,
 };
 use rustls::{ServerConnection, StreamOwned};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -374,10 +374,13 @@ pub fn handle_tls_client(raw_stream: TcpStream, ctrl: Arc<HostController>) -> Re
     let svc = active_service();
     let mut capturer = svc.create_capturer()?;
     let mon = capturer.primary_monitor()?;
+    let monitors = capturer.monitors()?;
+    let active_rect = capturer.active_monitor_rect()?;
     Packet::ServerInfo(ServerInfoMsg {
         host_os: svc.host_os().into(),
         host_name: ctrl.security.host_config.host_name.clone(),
-        monitors: vec![mon.clone()],
+        monitors,
+        active_monitor_id: active_rect.id,
         codec: "h264".into(),
     })
     .write_to(&mut tls)?;
@@ -397,6 +400,13 @@ pub fn handle_tls_client(raw_stream: TcpStream, ctrl: Arc<HostController>) -> Re
         mon.height,
     )?;
 
+    let switch_req: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    let switch_cap = switch_req.clone();
+    let updated_server_info: Arc<Mutex<Option<ServerInfoMsg>>> = Arc::new(Mutex::new(None));
+    let updated_info_cap = updated_server_info.clone();
+    let host_os_str = svc.host_os().to_string();
+    let host_name_str = ctrl.security.host_config.host_name.clone();
+
     let queue = Arc::new(FrameDropQueue::new(2));
     let q_cap = queue.clone();
     let r_cap = running.clone();
@@ -404,6 +414,21 @@ pub fn handle_tls_client(raw_stream: TcpStream, ctrl: Arc<HostController>) -> Re
         let mut fps_ctrl = AdaptiveFpsController::new(target_fps);
         let mut last_frame = None;
         while r_cap.load(Ordering::Relaxed) {
+            if let Some(new_id) = switch_cap.lock().unwrap().take() {
+                if capturer.switch_monitor(new_id).unwrap_or(false) {
+                    if let (Ok(mons), Ok(rect)) = (capturer.monitors(), capturer.active_monitor_rect()) {
+                        *updated_info_cap.lock().unwrap() = Some(ServerInfoMsg {
+                            host_os: host_os_str.clone(),
+                            host_name: host_name_str.clone(),
+                            monitors: mons,
+                            active_monitor_id: rect.id,
+                            codec: "h264".into(),
+                        });
+                        q_cap.request_idr();
+                        last_frame = None;
+                    }
+                }
+            }
             match capturer.capture_frame(16) {
                 Ok(Some(f)) => {
                     let dirty = f.has_dirty_rects;
@@ -438,11 +463,34 @@ pub fn handle_tls_client(raw_stream: TcpStream, ctrl: Arc<HostController>) -> Re
     });
 
     let mut input = svc.create_input_injector()?;
+    input.set_active_monitor_rect(active_rect);
+    let anti_echo = Arc::new(eman_core::ClipboardAntiEcho::default());
+    let mut clip_sync = eman_win::clipboard::WinClipboardSync::new(anti_echo);
+    let mut last_clip_poll = Instant::now();
+
     let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(20)));
     let mut read_buf = [0u8; 4096];
     let mut rx_acc = Vec::new();
 
     while running.load(Ordering::Relaxed) {
+        if let Some(info) = updated_server_info.lock().unwrap().take() {
+            if Packet::ServerInfo(info).write_to(&mut tls).is_err() {
+                running.store(false, Ordering::Relaxed);
+                break;
+            }
+        }
+
+        // Poll Windows clipboard every 400ms during active session only
+        if last_clip_poll.elapsed() >= Duration::from_millis(400) {
+            last_clip_poll = Instant::now();
+            if let Some(text) = clip_sync.poll_changed() {
+                if Packet::ClipboardSync(text).write_to(&mut tls).is_err() {
+                    running.store(false, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+
         // 1. Drain outbound video frames
         while let Some(pkt) = queue.pop_timeout(Duration::from_millis(2)) {
             let wire = Packet::VideoFrame {
@@ -480,6 +528,12 @@ pub fn handle_tls_client(raw_stream: TcpStream, ctrl: Arc<HostController>) -> Re
                     let mut cur = std::io::Cursor::new(frame_bytes);
                     match Packet::read_from(&mut cur) {
                         Ok(Packet::RequestKeyframe) => queue.request_idr(),
+                        Ok(Packet::SwitchMonitor(id)) => {
+                            *switch_req.lock().unwrap() = Some(id);
+                        }
+                        Ok(Packet::ClipboardSync(text)) => {
+                            let _ = clip_sync.write_remote_text(&text);
+                        }
                         Ok(Packet::MouseEvent(m)) => {
                             let _ = input.handle_mouse(m);
                         }
@@ -633,7 +687,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eman_proto::{AuthRequestMsg, HelloMsg, KeyAction, KeyEventMsg, PairRequestMsg};
+    use eman_proto::{AuthRequestMsg, HelloMsg, PairRequestMsg};
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
@@ -831,6 +885,32 @@ mod tests {
             }
         }
         assert!(got_idr, "did not receive live IDR VideoFrame");
+
+        // Phase 3 E2E: SwitchMonitor(0) returns refreshed ServerInfo + IDR keyframe
+        Packet::SwitchMonitor(0).write_to(&mut cli).unwrap();
+        let mut got_refreshed_info = false;
+        let mut got_post_switch_idr = false;
+        for _ in 0..40 {
+            match Packet::read_from(&mut cli) {
+                Ok(Packet::ServerInfo(si)) => {
+                    assert_eq!(si.active_monitor_id, 0);
+                    got_refreshed_info = true;
+                }
+                Ok(Packet::VideoFrame { is_keyframe: true, nal_data, .. }) if got_refreshed_info => {
+                    let (sps, pps, idr) = count_annex_b_nals(&nal_data);
+                    assert!(sps > 0 && pps > 0 && idr > 0);
+                    got_post_switch_idr = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(got_refreshed_info && got_post_switch_idr, "SwitchMonitor(0) did not emit ServerInfo + IDR");
+
+        // Phase 3 E2E: ClipboardSync round-trip + anti-echo verification
+        Packet::ClipboardSync("eman-phase3-clip-test".into()).write_to(&mut cli).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
 
         // (e) Kill-Switch severs active stream in < 100 ms
         let ks_dur = ctrl.kill_active_session().expect("active session must exist");

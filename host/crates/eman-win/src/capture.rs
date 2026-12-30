@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use eman_core::{CapturedFrame, ScreenCapturer};
+use eman_core::{CapturedFrame, MonitorRect, ScreenCapturer};
 use eman_proto::MonitorInfo;
 use std::time::Instant;
 use windows::core::Interface;
@@ -11,16 +11,20 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 
 pub struct DxgiCapturer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    adapter: IDXGIAdapter,
     output1: IDXGIOutput1,
-    duplication: IDXGIOutputDuplication,
+    duplication: Option<IDXGIOutputDuplication>,
     staging: Option<ID3D11Texture2D>,
+    monitors: Vec<MonitorRect>,
+    active_idx: u32,
     width: u32,
     height: u32,
     start_time: Instant,
@@ -53,12 +57,29 @@ impl DxgiCapturer {
 
             let dxgi_device: IDXGIDevice = device.cast()?;
             let adapter = dxgi_device.GetAdapter()?;
+            let mut monitors = Vec::new();
+            let mut idx = 0u32;
+            while let Ok(out) = adapter.EnumOutputs(idx) {
+                if let Ok(desc) = out.GetDesc() {
+                    let rc = desc.DesktopCoordinates;
+                    monitors.push(MonitorRect {
+                        id: idx,
+                        left: rc.left,
+                        top: rc.top,
+                        width: rc.right - rc.left,
+                        height: rc.bottom - rc.top,
+                        primary: idx == 0,
+                    });
+                }
+                idx += 1;
+            }
+            if monitors.is_empty() {
+                anyhow::bail!("No DXGI outputs found");
+            }
+
             let output = adapter.EnumOutputs(0).context("No primary DXGI output")?;
-            let output_desc = output.GetDesc()?;
-            let width = (output_desc.DesktopCoordinates.right
-                - output_desc.DesktopCoordinates.left) as u32;
-            let height = (output_desc.DesktopCoordinates.bottom
-                - output_desc.DesktopCoordinates.top) as u32;
+            let width = monitors[0].width as u32;
+            let height = monitors[0].height as u32;
 
             let output1: IDXGIOutput1 = output.cast()?;
             let duplication = output1
@@ -68,9 +89,12 @@ impl DxgiCapturer {
             Ok(Self {
                 device,
                 context,
+                adapter,
                 output1,
-                duplication,
+                duplication: Some(duplication),
                 staging: None,
+                monitors,
+                active_idx: 0,
                 width,
                 height,
                 start_time: Instant::now(),
@@ -83,10 +107,12 @@ impl DxgiCapturer {
 
     fn reinit_duplication(&mut self) -> Result<()> {
         unsafe {
-            self.duplication = self
-                .output1
-                .DuplicateOutput(&self.device)
-                .context("DuplicateOutput re-init failed")?;
+            self.duplication = None;
+            self.duplication = Some(
+                self.output1
+                    .DuplicateOutput(&self.device)
+                    .context("DuplicateOutput re-init failed")?,
+            );
             self.staging = None;
             Ok(())
         }
@@ -224,12 +250,50 @@ unsafe impl Send for DxgiCapturer {}
 
 impl ScreenCapturer for DxgiCapturer {
     fn primary_monitor(&self) -> Result<MonitorInfo> {
+        let m = &self.monitors[self.active_idx as usize];
         Ok(MonitorInfo {
-            id: 0,
-            width: self.width,
-            height: self.height,
-            primary: true,
+            id: m.id,
+            width: m.width as u32,
+            height: m.height as u32,
+            primary: m.primary,
         })
+    }
+
+    fn monitors(&self) -> Result<Vec<MonitorInfo>> {
+        Ok(self
+            .monitors
+            .iter()
+            .map(|m| MonitorInfo {
+                id: m.id,
+                width: m.width as u32,
+                height: m.height as u32,
+                primary: m.primary,
+            })
+            .collect())
+    }
+
+    fn active_monitor_rect(&self) -> Result<MonitorRect> {
+        Ok(self.monitors[self.active_idx as usize])
+    }
+
+    fn switch_monitor(&mut self, monitor_id: u32) -> Result<bool> {
+        if (monitor_id as usize) >= self.monitors.len() {
+            return Ok(false);
+        }
+        unsafe {
+            self.duplication = None;
+            let output = self.adapter.EnumOutputs(monitor_id)?;
+            let output1: IDXGIOutput1 = output.cast()?;
+            let dup = output1.DuplicateOutput(&self.device)?;
+            self.output1 = output1;
+            self.duplication = Some(dup);
+            self.staging = None;
+            self.active_idx = monitor_id;
+            let m = self.monitors[monitor_id as usize];
+            self.width = m.width as u32;
+            self.height = m.height as u32;
+            Ok(true)
+        }
     }
 
     fn capture_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
@@ -237,9 +301,14 @@ impl ScreenCapturer for DxgiCapturer {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
 
-            let hr = self
-                .duplication
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource);
+            let dup = match self.duplication.as_ref() {
+                Some(d) => d.clone(),
+                None => {
+                    self.reinit_duplication()?;
+                    return Ok(None);
+                }
+            };
+            let hr = dup.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource);
             if let Err(e) = hr {
                 if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
                     return Ok(None);
@@ -257,8 +326,7 @@ impl ScreenCapturer for DxgiCapturer {
                 let mut buf = vec![0u8; frame_info.PointerShapeBufferSize as usize];
                 let mut req_size = 0u32;
                 let mut pinfo = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
-                if self
-                    .duplication
+                if dup
                     .GetFramePointerShape(
                         buf.len() as u32,
                         buf.as_mut_ptr() as *mut _,
@@ -279,7 +347,7 @@ impl ScreenCapturer for DxgiCapturer {
             let resource = match resource {
                 Some(r) => r,
                 None => {
-                    let _ = self.duplication.ReleaseFrame();
+                    let _ = dup.ReleaseFrame();
                     return Ok(None);
                 }
             };
@@ -311,7 +379,7 @@ impl ScreenCapturer for DxgiCapturer {
             }
 
             self.context.Unmap(&staging, 0);
-            let _ = self.duplication.ReleaseFrame();
+            let _ = dup.ReleaseFrame();
 
             if frame_info.PointerPosition.Visible.as_bool() {
                 self.overlay_cursor(

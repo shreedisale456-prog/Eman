@@ -1,8 +1,11 @@
 package com.eman.client
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaFormat
@@ -13,6 +16,7 @@ import android.os.Bundle
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -24,24 +28,36 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import com.eman.client.input.ModifierBarState
+import com.eman.client.input.ModifierKey
+import com.eman.client.input.StickyState
+import com.eman.client.input.TrackpadAction
+import com.eman.client.input.TrackpadEngine
+import com.eman.client.input.ViewportMapper
 import com.eman.client.net.TlsPinning
 import com.eman.client.proto.EmanProto
 import com.eman.client.store.PairedHostRecord
@@ -63,6 +79,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLSocket
 import kotlin.concurrent.thread
+import kotlin.math.roundToInt
 
 private val BgDark = Color(0xFF0B0B0B)
 private val SurfaceCard = Color(0xFF141414)
@@ -82,9 +99,7 @@ data class DiscoveredHost(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent {
-            EmanApp()
-        }
+        setContent { EmanApp() }
     }
 }
 
@@ -99,6 +114,7 @@ fun EmanApp() {
     var usbReady by remember { mutableStateOf(false) }
 
     var connected by remember { mutableStateOf(false) }
+    var serverInfo by remember { mutableStateOf<EmanProto.Packet.ServerInfo?>(null) }
     var bannerMsg by remember { mutableStateOf<String?>(null) }
     var showQrScanner by remember { mutableStateOf(false) }
     var showManualDialog by remember { mutableStateOf(false) }
@@ -109,7 +125,32 @@ fun EmanApp() {
     var showKeyboardBar by remember { mutableStateOf(false) }
     var textInput by remember { mutableStateOf("") }
 
+    // Phase 3 Ergonomics State
+    var trackpadMode by remember { mutableStateOf(true) }
+    var hudExpanded by remember { mutableStateOf(true) }
+    var hudLastInteract by remember { mutableStateOf(System.currentTimeMillis()) }
+    var hudOffsetX by remember { mutableStateOf(16f) }
+    var hudOffsetY by remember { mutableStateOf(24f) }
+    var zoomScaleState by remember { mutableStateOf(1.0f) }
+
+    val viewportMapper = remember { ViewportMapper() }
+    val trackpadEngine = remember { TrackpadEngine() }
+    val modifierBar = remember(serverInfo?.hostOs) {
+        ModifierBarState(serverInfo?.hostOs ?: "windows")
+    }
+    var modUiTick by remember { mutableStateOf(0) }
+
     val sessionHolder = remember { mutableStateOf<EmanSession?>(null) }
+
+    // Auto-collapse/dim Floating Pill HUD after 4 seconds of inactivity
+    LaunchedEffect(connected, hudExpanded, hudLastInteract) {
+        if (connected && hudExpanded) {
+            delay(4000)
+            if (System.currentTimeMillis() - hudLastInteract >= 3900) {
+                hudExpanded = false
+            }
+        }
+    }
 
     // Periodic USB 127.0.0.1:7420 probe while on Home
     LaunchedEffect(connected) {
@@ -126,6 +167,21 @@ fun EmanApp() {
             }
             delay(2000)
         }
+    }
+
+    // Bidirectional Android ClipboardManager listener while streaming
+    DisposableEffect(connected) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val listener = ClipboardManager.OnPrimaryClipChangedListener {
+            if (connected) {
+                val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                if (!clipText.isNullOrEmpty() && modifierBar.shouldSendLocalClipboard(clipText)) {
+                    sessionHolder.value?.sendClipboard(clipText)
+                }
+            }
+        }
+        if (connected) cm.addPrimaryClipChangedListener(listener)
+        onDispose { cm.removePrimaryClipChangedListener(listener) }
     }
 
     // Real-time NsdManager (_eman._tcp.) LAN discovery
@@ -151,16 +207,40 @@ fun EmanApp() {
             override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {}
             override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {}
         }
-        try {
-            nsd.discoverServices("_eman._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
-        } catch (_: Exception) {
-        }
-        onDispose {
-            try {
-                nsd.stopServiceDiscovery(listener)
-            } catch (_: Exception) {
+        try { nsd.discoverServices("_eman._tcp.", NsdManager.PROTOCOL_DNS_SD, listener) } catch (_: Exception) {}
+        onDispose { try { nsd.stopServiceDiscovery(listener) } catch (_: Exception) {} }
+    }
+
+    fun launchSession(rec: PairedHostRecord, addrs: List<String>) {
+        val sess = EmanSession(
+            record = rec,
+            candidateAddrs = addrs,
+            deviceId = store.getOrCreateDeviceId(),
+            onConnected = { info ->
+                serverInfo = info
+                connected = true
+            },
+            onServerInfoUpdated = { info -> serverInfo = info },
+            onClipboardFromPc = { text ->
+                modifierBar.recordRemoteClipboard(text)
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("eman", text))
+                Toast.makeText(context, "Clipboard synced from PC", Toast.LENGTH_SHORT).show()
+            },
+            onDisconnected = { reason ->
+                modifierBar.releaseAll()
+                connected = false
+                sessionHolder.value = null
+                bannerMsg = reason
+            },
+            onTelemetry = { fps, rtt, mbps ->
+                fpsText = "$fps fps"
+                rttText = "$rtt ms"
+                bitrateText = String.format("%.1f Mbps", mbps)
             }
-        }
+        )
+        sessionHolder.value = sess
+        sess.start()
     }
 
     fun startPairAndConnect(addrs: List<String>, port: Int, certSha256: String, pin: String) {
@@ -173,28 +253,9 @@ fun EmanApp() {
                 onSuccess = { rec ->
                     pairedHosts = store.listHosts()
                     bannerMsg = null
-                    val sess = EmanSession(
-                        record = rec,
-                        candidateAddrs = (if (usbReady) listOf("127.0.0.1") else emptyList()) + rec.addrs,
-                        deviceId = store.getOrCreateDeviceId(),
-                        onConnected = { connected = true },
-                        onDisconnected = { reason ->
-                            connected = false
-                            sessionHolder.value = null
-                            bannerMsg = reason
-                        },
-                        onTelemetry = { fps, rtt, mbps ->
-                            fpsText = "$fps fps"
-                            rttText = "$rtt ms"
-                            bitrateText = String.format("%.1f Mbps", mbps)
-                        }
-                    )
-                    sessionHolder.value = sess
-                    sess.start()
+                    launchSession(rec, (if (usbReady) listOf("127.0.0.1") else emptyList()) + rec.addrs)
                 },
-                onFailure = { e ->
-                    bannerMsg = "Pairing failed: ${e.message}"
-                }
+                onFailure = { e -> bannerMsg = "Pairing failed: ${e.message}" }
             )
         }
     }
@@ -205,11 +266,7 @@ fun EmanApp() {
         if (granted) showQrScanner = true else bannerMsg = "Camera permission required for QR scan"
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(BgDark)
-    ) {
+    Box(modifier = Modifier.fillMaxSize().background(BgDark)) {
         if (showQrScanner) {
             QrScannerOverlay(
                 onScanned = { raw ->
@@ -226,9 +283,7 @@ fun EmanApp() {
             )
         } else if (!connected) {
             Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(20.dp),
+                modifier = Modifier.fillMaxSize().padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 Row(
@@ -247,23 +302,15 @@ fun EmanApp() {
                         OutlinedButton(
                             onClick = { showManualDialog = true },
                             border = BorderStroke(1.dp, BorderSubtle)
-                        ) {
-                            Text("Manual Pair", color = Color.White, fontSize = 12.sp)
-                        }
+                        ) { Text("Manual Pair", color = Color.White, fontSize = 12.sp) }
                         Button(
                             onClick = {
                                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
                                     PackageManager.PERMISSION_GRANTED
-                                ) {
-                                    showQrScanner = true
-                                } else {
-                                    camPermLauncher.launch(Manifest.permission.CAMERA)
-                                }
+                                ) showQrScanner = true else camPermLauncher.launch(Manifest.permission.CAMERA)
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
-                        ) {
-                            Text("Scan QR", color = Color.White, fontSize = 12.sp)
-                        }
+                        ) { Text("Scan QR", color = Color.White, fontSize = 12.sp) }
                     }
                 }
 
@@ -274,12 +321,7 @@ fun EmanApp() {
                         border = BorderStroke(1.dp, BorderSubtle),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = bannerMsg!!,
-                            color = Color(0xFFFFD60A),
-                            fontSize = 13.sp,
-                            modifier = Modifier.padding(12.dp)
-                        )
+                        Text(bannerMsg!!, color = Color(0xFFFFD60A), fontSize = 13.sp, modifier = Modifier.padding(12.dp))
                     }
                 }
 
@@ -296,59 +338,25 @@ fun EmanApp() {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column {
-                                Text(
-                                    text = "USB Direct Ready • Ultra-Low Latency",
-                                    color = Color.White,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 14.sp
-                                )
-                                Text(
-                                    text = "127.0.0.1:7420 tunnel active",
-                                    color = Color(0xFFB0D4FF),
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
+                                Text("USB Direct Ready • Ultra-Low Latency", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                Text("127.0.0.1:7420 tunnel active", color = Color(0xFFB0D4FF), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                             }
                             val firstHost = pairedHosts.firstOrNull()
                             Button(
                                 onClick = {
                                     if (firstHost != null) {
-                                        val sess = EmanSession(
-                                            record = firstHost,
-                                            candidateAddrs = listOf("127.0.0.1") + firstHost.addrs,
-                                            deviceId = store.getOrCreateDeviceId(),
-                                            onConnected = { connected = true },
-                                            onDisconnected = { reason ->
-                                                connected = false
-                                                sessionHolder.value = null
-                                                bannerMsg = reason
-                                            },
-                                            onTelemetry = { fps, rtt, mbps ->
-                                                fpsText = "$fps fps"
-                                                rttText = "$rtt ms"
-                                                bitrateText = String.format("%.1f Mbps", mbps)
-                                            }
-                                        )
-                                        sessionHolder.value = sess
-                                        sess.start()
+                                        launchSession(firstHost, listOf("127.0.0.1") + firstHost.addrs)
                                     } else {
                                         showManualDialog = true
                                     }
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
-                            ) {
-                                Text(if (firstHost != null) "Connect USB" else "Pair USB", color = Color.White)
-                            }
+                            ) { Text(if (firstHost != null) "Connect USB" else "Pair USB", color = Color.White) }
                         }
                     }
                 }
 
-                Text(
-                    text = "PAIRED DEVICES",
-                    color = Color(0xFF8E8E93),
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace
-                )
+                Text("PAIRED DEVICES", color = Color(0xFF8E8E93), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
 
                 if (pairedHosts.isEmpty()) {
                     Surface(
@@ -381,44 +389,19 @@ fun EmanApp() {
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(8.dp)
-                                                    .clip(CircleShape)
-                                                    .background(if (isOnline) OnlineGreen else Color(0xFF48484A))
-                                            )
-                                            Text(
-                                                text = host.hostName,
-                                                color = Color.White,
-                                                fontWeight = FontWeight.SemiBold,
-                                                fontSize = 15.sp
-                                            )
-                                            Text(
-                                                text = host.hostOs.uppercase(),
-                                                color = ElectricBlue,
-                                                fontSize = 10.sp,
-                                                fontFamily = FontFamily.Monospace
-                                            )
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(if (isOnline) OnlineGreen else Color(0xFF48484A)))
+                                            Text(host.hostName, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                            Text(host.hostOs.uppercase(), color = ElectricBlue, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                                         }
                                         val ipSummary = mdnsMatch?.ip ?: host.addrs.firstOrNull() ?: "127.0.0.1"
-                                        Text(
-                                            text = "$ipSummary:${host.port}",
-                                            color = Color(0xFF8E8E93),
-                                            fontSize = 12.sp,
-                                            fontFamily = FontFamily.Monospace
-                                        )
+                                        Text("$ipSummary:${host.port}", color = Color(0xFF8E8E93), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                                     }
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         TextButton(onClick = {
                                             store.removeHost(host.hostId)
                                             pairedHosts = store.listHosts()
-                                        }) {
-                                            Text("Unpair", color = DisconnectRed, fontSize = 12.sp)
-                                        }
+                                        }) { Text("Unpair", color = DisconnectRed, fontSize = 12.sp) }
                                         Button(
                                             onClick = {
                                                 val ordered = buildList {
@@ -426,29 +409,10 @@ fun EmanApp() {
                                                     if (mdnsMatch != null) add(mdnsMatch.ip)
                                                     addAll(host.addrs)
                                                 }.distinct()
-                                                val sess = EmanSession(
-                                                    record = host,
-                                                    candidateAddrs = ordered,
-                                                    deviceId = store.getOrCreateDeviceId(),
-                                                    onConnected = { connected = true },
-                                                    onDisconnected = { reason ->
-                                                        connected = false
-                                                        sessionHolder.value = null
-                                                        bannerMsg = reason
-                                                    },
-                                                    onTelemetry = { fps, rtt, mbps ->
-                                                        fpsText = "$fps fps"
-                                                        rttText = "$rtt ms"
-                                                        bitrateText = String.format("%.1f Mbps", mbps)
-                                                    }
-                                                )
-                                                sessionHolder.value = sess
-                                                sess.start()
+                                                launchSession(host, ordered)
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
-                                        ) {
-                                            Text("Connect", color = Color.White, fontSize = 12.sp)
-                                        }
+                                        ) { Text("Connect", color = Color.White, fontSize = 12.sp) }
                                     }
                                 }
                             }
@@ -469,51 +433,115 @@ fun EmanApp() {
             }
         } else {
             val sess = sessionHolder.value
+            val textureViewRef = remember { mutableStateOf<TextureView?>(null) }
+
+            fun applyViewportTransform() {
+                val tv = textureViewRef.value ?: return
+                val params = viewportMapper.transformParams()
+                val m = Matrix().apply {
+                    setScale(params[0], params[0], params[3], params[4])
+                    postTranslate(params[1], params[2])
+                }
+                tv.setTransform(m)
+                zoomScaleState = viewportMapper.scale
+            }
+
             AndroidView(
                 factory = { ctx ->
                     TextureView(ctx).apply {
+                        textureViewRef.value = this
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                viewportMapper.updateSizes(width.toFloat(), height.toFloat(), 1280f, 720f)
                                 sess?.attachSurface(Surface(st))
                             }
-                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                                viewportMapper.updateSizes(width.toFloat(), height.toFloat(), 1280f, 720f)
+                                applyViewportTransform()
+                            }
                             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                                 sess?.detachSurface()
                                 return true
                             }
                             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                         }
-                        var twoFingerDown = false
-                        var downX = 0f
-                        var downY = 0f
-                        var moved = false
-                        setOnTouchListener { v, ev ->
-                            val nx = (ev.x / v.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                            val ny = (ev.y / v.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                            when (ev.actionMasked) {
-                                MotionEvent.ACTION_DOWN -> {
-                                    twoFingerDown = false
-                                    moved = false
-                                    downX = ev.x
-                                    downY = ev.y
-                                    sess?.sendMouse(EmanProto.MouseAction.MOVE_ABS, EmanProto.MouseButton.NONE, nx, ny)
-                                }
-                                MotionEvent.ACTION_POINTER_DOWN -> {
-                                    if (ev.pointerCount == 2) twoFingerDown = true
-                                }
-                                MotionEvent.ACTION_MOVE -> {
-                                    if (ev.pointerCount == 1 && !twoFingerDown) {
-                                        if (kotlin.math.abs(ev.x - downX) > 6f || kotlin.math.abs(ev.y - downY) > 6f) moved = true
-                                        sess?.sendMouse(EmanProto.MouseAction.MOVE_ABS, EmanProto.MouseButton.NONE, nx, ny)
+                        var directDownTime = 0L
+                        var directMoved = false
+                        var directLongPressed = false
+                        var prevPinchSpan = 0f
+                        setOnTouchListener { _, ev ->
+                            if (trackpadMode) {
+                                when (ev.actionMasked) {
+                                    MotionEvent.ACTION_DOWN -> {
+                                        trackpadEngine.onDown(ev.x, ev.y, ev.eventTime).forEach { act ->
+                                            dispatchTrackpadAction(act, sess)
+                                        }
+                                    }
+                                    MotionEvent.ACTION_POINTER_DOWN -> {
+                                        if (ev.pointerCount >= 2) {
+                                            trackpadEngine.onPointerDown(ev.getX(0), ev.getY(0), ev.getX(1), ev.getY(1))
+                                        }
+                                    }
+                                    MotionEvent.ACTION_MOVE -> {
+                                        val acts = if (ev.pointerCount >= 2) {
+                                            trackpadEngine.onMove(ev.getX(0), ev.getY(0), ev.getX(1), ev.getY(1))
+                                        } else {
+                                            trackpadEngine.onMove(ev.x, ev.y)
+                                        }
+                                        acts.forEach { act ->
+                                            if (act is TrackpadAction.PinchZoom) {
+                                                viewportMapper.zoomBy(act.factor, act.focusX, act.focusY)
+                                                applyViewportTransform()
+                                            } else {
+                                                dispatchTrackpadAction(act, sess)
+                                            }
+                                        }
+                                    }
+                                    MotionEvent.ACTION_UP -> {
+                                        trackpadEngine.onUp(ev.eventTime).forEach { act ->
+                                            dispatchTrackpadAction(act, sess)
+                                        }
                                     }
                                 }
-                                MotionEvent.ACTION_UP -> {
-                                    if (twoFingerDown) {
-                                        sess?.sendMouse(EmanProto.MouseAction.DOWN, EmanProto.MouseButton.RIGHT, nx, ny)
-                                        sess?.sendMouse(EmanProto.MouseAction.UP, EmanProto.MouseButton.RIGHT, nx, ny)
-                                    } else if (!moved) {
+                            } else {
+                                // Direct Touch Mode
+                                val (nx, ny) = viewportMapper.screenToNormalized(ev.x, ev.y)
+                                when (ev.actionMasked) {
+                                    MotionEvent.ACTION_DOWN -> {
+                                        directDownTime = ev.eventTime
+                                        directMoved = false
+                                        directLongPressed = false
                                         sess?.sendMouse(EmanProto.MouseAction.DOWN, EmanProto.MouseButton.LEFT, nx, ny)
-                                        sess?.sendMouse(EmanProto.MouseAction.UP, EmanProto.MouseButton.LEFT, nx, ny)
+                                    }
+                                    MotionEvent.ACTION_POINTER_DOWN -> {
+                                        if (ev.pointerCount >= 2) {
+                                            prevPinchSpan = kotlin.math.hypot(ev.getX(1) - ev.getX(0), ev.getY(1) - ev.getY(0)).coerceAtLeast(1f)
+                                        }
+                                    }
+                                    MotionEvent.ACTION_MOVE -> {
+                                        if (ev.pointerCount >= 2) {
+                                            val span = kotlin.math.hypot(ev.getX(1) - ev.getX(0), ev.getY(1) - ev.getY(0)).coerceAtLeast(1f)
+                                            val midX = (ev.getX(0) + ev.getX(1)) * 0.5f
+                                            val midY = (ev.getY(0) + ev.getY(1)) * 0.5f
+                                            viewportMapper.zoomBy(span / prevPinchSpan, midX, midY)
+                                            prevPinchSpan = span
+                                            applyViewportTransform()
+                                        } else {
+                                            directMoved = true
+                                            if (!directLongPressed && (ev.eventTime - directDownTime) >= 450L) {
+                                                directLongPressed = true
+                                                sess?.sendMouse(EmanProto.MouseAction.UP, EmanProto.MouseButton.LEFT, nx, ny)
+                                                sess?.sendMouse(EmanProto.MouseAction.DOWN, EmanProto.MouseButton.RIGHT, nx, ny)
+                                                sess?.sendMouse(EmanProto.MouseAction.UP, EmanProto.MouseButton.RIGHT, nx, ny)
+                                            } else {
+                                                sess?.sendMouse(EmanProto.MouseAction.MOVE_ABS, EmanProto.MouseButton.NONE, nx, ny)
+                                            }
+                                        }
+                                    }
+                                    MotionEvent.ACTION_UP -> {
+                                        if (!directLongPressed) {
+                                            sess?.sendMouse(EmanProto.MouseAction.UP, EmanProto.MouseButton.LEFT, nx, ny)
+                                        }
                                     }
                                 }
                             }
@@ -524,40 +552,97 @@ fun EmanApp() {
                 modifier = Modifier.fillMaxSize()
             )
 
-            Row(
+            // Floating Collapsible Pill HUD (draggable, 4s auto-dim)
+            Surface(
+                color = SurfaceCard.copy(alpha = if (hudExpanded) 0.94f else 0.55f),
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, BorderSubtle),
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .offset { IntOffset(hudOffsetX.roundToInt(), hudOffsetY.roundToInt()) }
+                    .pointerInput(Unit) {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            hudOffsetX += dragAmount.x
+                            hudOffsetY += dragAmount.y
+                            hudLastInteract = System.currentTimeMillis()
+                        }
+                    }
             ) {
-                Surface(
-                    color = SurfaceCard.copy(alpha = 0.88f),
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, BorderSubtle)
-                ) {
-                    Text(
-                        text = "$fpsText • $rttText • $bitrateText",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                    )
-                }
-                Button(
-                    onClick = { showKeyboardBar = !showKeyboardBar },
-                    colors = ButtonDefaults.buttonColors(containerColor = SurfaceCard),
-                    border = BorderStroke(1.dp, BorderSubtle),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                ) {
-                    Text("Keyboard", color = Color.White, fontSize = 12.sp)
-                }
-                Button(
-                    onClick = { sess?.close("Disconnected by user") },
-                    colors = ButtonDefaults.buttonColors(containerColor = DisconnectRed),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                ) {
-                    Text("Disconnect", color = Color.White, fontSize = 12.sp)
+                if (!hudExpanded) {
+                    TextButton(
+                        onClick = {
+                            hudExpanded = true
+                            hudLastInteract = System.currentTimeMillis()
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text("HUD • $fpsText", color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = {
+                                trackpadMode = !trackpadMode
+                                hudLastInteract = System.currentTimeMillis()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = if (trackpadMode) ElectricBlue else BorderSubtle),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) { Text(if (trackpadMode) "Trackpad" else "Touch", color = Color.White, fontSize = 11.sp) }
+
+                        Button(
+                            onClick = {
+                                showKeyboardBar = !showKeyboardBar
+                                hudLastInteract = System.currentTimeMillis()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = if (showKeyboardBar) ElectricBlue else BorderSubtle),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) { Text("Keys", color = Color.White, fontSize = 11.sp) }
+
+                        val mons = serverInfo?.monitors ?: emptyList()
+                        val curMon = serverInfo?.activeMonitorId ?: 0
+                        Button(
+                            onClick = {
+                                val next = if (mons.isNotEmpty()) (curMon + 1) % mons.size else 0
+                                sess?.sendSwitchMonitor(next)
+                                hudLastInteract = System.currentTimeMillis()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = BorderSubtle),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) { Text("M${curMon + 1}", color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
+
+                        Button(
+                            onClick = {
+                                viewportMapper.reset()
+                                applyViewportTransform()
+                                hudLastInteract = System.currentTimeMillis()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (zoomScaleState > 1.05f) ElectricBlue else BorderSubtle
+                            ),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) { Text("1x", color = Color.White, fontSize = 11.sp) }
+
+                        Text(
+                            text = "$fpsText • $rttText • $bitrateText",
+                            color = Color(0xFFB0B0B0),
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+
+                        Button(
+                            onClick = {
+                                modifierBar.releaseAll().forEach { sess?.sendKeyEvent(it) }
+                                sess?.close("Disconnected by user")
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = DisconnectRed),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) { Text("Disconnect", color = Color.White, fontSize = 11.sp) }
+                    }
                 }
             }
 
@@ -565,47 +650,121 @@ fun EmanApp() {
                 Surface(
                     color = SurfaceCard,
                     border = BorderStroke(1.dp, BorderSubtle),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .padding(8.dp),
-                    shape = RoundedCornerShape(8.dp)
+                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(8.dp),
+                    shape = RoundedCornerShape(10.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = textInput,
-                            onValueChange = { newVal ->
-                                if (newVal.length > textInput.length) {
-                                    sess?.sendText(newVal.substring(textInput.length))
-                                } else if (newVal.length < textInput.length) {
-                                    sess?.sendKeyTap(0x2A)
+                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        // Sticky Modifier + One-Tap Action Strip
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val modItems = listOf(
+                                ModifierKey.CTRL to "Ctrl",
+                                ModifierKey.ALT to "Alt",
+                                ModifierKey.META to modifierBar.metaLabel(),
+                                ModifierKey.SHIFT to "Shift"
+                            )
+                            val _tick = modUiTick
+                            modItems.forEach { (mk, label) ->
+                                val st = modifierBar.stateOf(mk)
+                                Button(
+                                    onClick = {
+                                        modifierBar.tapModifier(mk).forEach { sess?.sendKeyEvent(it) }
+                                        modUiTick++
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (st != StickyState.OFF) ElectricBlue else BorderSubtle
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(if (st == StickyState.LOCKED) "$label*" else label, color = Color.White, fontSize = 11.sp)
                                 }
-                                textInput = newVal
-                            },
-                            placeholder = { Text("Type text...", color = Color.Gray) },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Button(
-                            onClick = { sess?.sendKeyTap(0x28) },
-                            colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
-                        ) {
-                            Text("Enter", color = Color.White)
+                            }
+                            val quickKeys = listOf(
+                                "Esc" to 0x29, "Tab" to 0x2B, "←" to 0x50, "↑" to 0x52,
+                                "↓" to 0x51, "→" to 0x4F, "Del" to 0x4C, "Home" to 0x4A, "End" to 0x4D
+                            )
+                            quickKeys.forEach { (lbl, hid) ->
+                                OutlinedButton(
+                                    onClick = {
+                                        modifierBar.tapKey(hid).forEach { sess?.sendKeyEvent(it) }
+                                        modUiTick++
+                                    },
+                                    border = BorderStroke(1.dp, BorderSubtle),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) { Text(lbl, color = Color.White, fontSize = 11.sp) }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val metaKey = if ((serverInfo?.hostOs ?: "windows") == "macos") ModifierKey.META else ModifierKey.CTRL
+                                    modifierBar.tapModifier(metaKey).forEach { sess?.sendKeyEvent(it) }
+                                    modifierBar.tapKey(0x06).forEach { sess?.sendKeyEvent(it) } // C
+                                    modUiTick++
+                                },
+                                border = BorderStroke(1.dp, BorderSubtle),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) { Text("Copy", color = Color.White, fontSize = 11.sp) }
+                            OutlinedButton(
+                                onClick = {
+                                    val metaKey = if ((serverInfo?.hostOs ?: "windows") == "macos") ModifierKey.META else ModifierKey.CTRL
+                                    modifierBar.tapModifier(metaKey).forEach { sess?.sendKeyEvent(it) }
+                                    modifierBar.tapKey(0x19).forEach { sess?.sendKeyEvent(it) } // V
+                                    modUiTick++
+                                },
+                                border = BorderStroke(1.dp, BorderSubtle),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) { Text("Paste", color = Color.White, fontSize = 11.sp) }
+                            OutlinedButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                                    if (!txt.isNullOrEmpty()) sess?.sendClipboard(txt)
+                                },
+                                border = BorderStroke(1.dp, ElectricBlue),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) { Text("Send Clipboard", color = ElectricBlue, fontSize = 11.sp) }
                         }
-                        Button(
-                            onClick = { sess?.sendKeyTap(0x2A) },
-                            colors = ButtonDefaults.buttonColors(containerColor = BorderSubtle)
-                        ) {
-                            Text("Bksp", color = Color.White)
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = textInput,
+                                onValueChange = { newVal ->
+                                    if (newVal.length > textInput.length) {
+                                        sess?.sendText(newVal.substring(textInput.length))
+                                    } else if (newVal.length < textInput.length) {
+                                        modifierBar.tapKey(0x2A).forEach { sess?.sendKeyEvent(it) }
+                                    }
+                                    textInput = newVal
+                                },
+                                placeholder = { Text("Type text...", color = Color.Gray) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Button(
+                                onClick = { modifierBar.tapKey(0x28).forEach { sess?.sendKeyEvent(it) } },
+                                colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
+                            ) { Text("Enter", color = Color.White) }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+private fun dispatchTrackpadAction(act: TrackpadAction, sess: EmanSession?) {
+    when (act) {
+        is TrackpadAction.MoveRel -> sess?.sendMouse(EmanProto.MouseAction.MOVE_REL, EmanProto.MouseButton.NONE, act.dx, act.dy)
+        is TrackpadAction.Click -> {
+            sess?.sendMouse(EmanProto.MouseAction.DOWN, act.button, 0f, 0f)
+            sess?.sendMouse(EmanProto.MouseAction.UP, act.button, 0f, 0f)
+        }
+        is TrackpadAction.MouseDown -> sess?.sendMouse(EmanProto.MouseAction.DOWN, act.button, 0f, 0f)
+        is TrackpadAction.MouseUp -> sess?.sendMouse(EmanProto.MouseAction.UP, act.button, 0f, 0f)
+        is TrackpadAction.Scroll -> sess?.sendScroll(act.scrollX, act.scrollY)
+        is TrackpadAction.PinchZoom -> {}
     }
 }
 
@@ -638,15 +797,12 @@ fun ManualPairDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
             ) { Text("Pair", color = Color.White) }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = Color.Gray) }
-        }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = Color.Gray) } }
     )
 }
 
 @Composable
 fun QrScannerOverlay(onScanned: (String) -> Unit, onCancel: () -> Unit) {
-    val context = LocalContext.current
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     val handled = remember { AtomicBoolean(false) }
 
@@ -668,9 +824,7 @@ fun QrScannerOverlay(onScanned: (String) -> Unit, onCancel: () -> Unit) {
                             val plane = img.planes[0]
                             val bytes = ByteArray(plane.buffer.remaining())
                             plane.buffer.get(bytes)
-                            val src = PlanarYUVLuminanceSource(
-                                bytes, img.width, img.height, 0, 0, img.width, img.height, false
-                            )
+                            val src = PlanarYUVLuminanceSource(bytes, img.width, img.height, 0, 0, img.width, img.height, false)
                             val res = reader.decode(BinaryBitmap(HybridBinarizer(src)))
                             if (handled.compareAndSet(false, true)) {
                                 ContextCompat.getMainExecutor(ctx).execute { onScanned(res.text) }
@@ -691,9 +845,7 @@ fun QrScannerOverlay(onScanned: (String) -> Unit, onCancel: () -> Unit) {
             onClick = onCancel,
             colors = ButtonDefaults.buttonColors(containerColor = DisconnectRed),
             modifier = Modifier.align(Alignment.BottomCenter).padding(24.dp)
-        ) {
-            Text("Cancel Scan", color = Color.White)
-        }
+        ) { Text("Cancel Scan", color = Color.White) }
     }
 }
 
@@ -712,12 +864,8 @@ private fun pairOverTls(
                 val out = BufferedOutputStream(s.outputStream)
                 val inp = BufferedInputStream(s.inputStream)
                 val devId = store.getOrCreateDeviceId()
-                EmanProto.writePacket(
-                    out,
-                    EmanProto.Packet.PairRequest(pin, devId, Build.MODEL ?: "Android")
-                )
-                val resp = EmanProto.readPacket(inp) as? EmanProto.Packet.PairResponse
-                    ?: error("Unexpected response")
+                EmanProto.writePacket(out, EmanProto.Packet.PairRequest(pin, devId, Build.MODEL ?: "Android"))
+                val resp = EmanProto.readPacket(inp) as? EmanProto.Packet.PairResponse ?: error("Unexpected response")
                 if (!resp.ok || resp.deviceToken == null || resp.hostId == null) {
                     error(resp.error ?: "Pairing rejected")
                 }
@@ -745,6 +893,8 @@ class EmanSession(
     private val candidateAddrs: List<String>,
     private val deviceId: String,
     private val onConnected: (EmanProto.Packet.ServerInfo) -> Unit,
+    private val onServerInfoUpdated: (EmanProto.Packet.ServerInfo) -> Unit,
+    private val onClipboardFromPc: (String) -> Unit,
     private val onDisconnected: (String) -> Unit,
     private val onTelemetry: (Int, Long, Double) -> Unit
 ) {
@@ -776,14 +926,9 @@ class EmanSession(
                 EmanProto.writePacket(out, EmanProto.Packet.AuthRequest(deviceId, record.deviceToken))
                 val authResp = EmanProto.readPacket(inp) as? EmanProto.Packet.AuthResponse
                     ?: throw IllegalStateException("Expected AuthResponse")
-                if (!authResp.ok) {
-                    throw IllegalStateException(authResp.error ?: "Auth rejected")
-                }
+                if (!authResp.ok) throw IllegalStateException(authResp.error ?: "Auth rejected")
 
-                EmanProto.writePacket(
-                    out,
-                    EmanProto.Packet.Hello(Build.MODEL ?: "Android", 1280, 720, 60)
-                )
+                EmanProto.writePacket(out, EmanProto.Packet.Hello(Build.MODEL ?: "Android", 1280, 720, 60))
                 val info = EmanProto.readPacket(inp) as? EmanProto.Packet.ServerInfo
                     ?: throw IllegalStateException("Expected ServerInfo")
                 onConnected(info)
@@ -798,9 +943,7 @@ class EmanSession(
                             sendQueue.offer(EmanProto.Packet.Ping(System.nanoTime() / 1000L))
                         }
                         val pkt = sendQueue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS)
-                        if (pkt != null) {
-                            EmanProto.writePacket(out, pkt)
-                        }
+                        if (pkt != null) EmanProto.writePacket(out, pkt)
                     }
                 }
 
@@ -816,6 +959,8 @@ class EmanSession(
                             bytesCount += pkt.nalData.size
                             decodeVideoFrame(pkt)
                         }
+                        is EmanProto.Packet.ServerInfo -> onServerInfoUpdated(pkt)
+                        is EmanProto.Packet.ClipboardSync -> onClipboardFromPc(pkt.text)
                         is EmanProto.Packet.Pong -> {
                             val nowUs = System.nanoTime() / 1000L
                             lastRttMs = ((nowUs - pkt.timestampUs) / 1000L).coerceAtLeast(0L)
@@ -843,9 +988,7 @@ class EmanSession(
         surface = s
         try {
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1280, 720).apply {
-                if (Build.VERSION.SDK_INT >= 30) {
-                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                }
+                if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
             }
             val mc = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -859,11 +1002,7 @@ class EmanSession(
 
     @Synchronized
     fun detachSurface() {
-        try {
-            codec?.stop()
-            codec?.release()
-        } catch (_: Exception) {
-        }
+        try { codec?.stop(); codec?.release() } catch (_: Exception) {}
         codec = null
         surface?.release()
         surface = null
@@ -895,21 +1034,31 @@ class EmanSession(
         sendQueue.offer(EmanProto.Packet.MouseEvent(action, button, x, y))
     }
 
+    fun sendScroll(scrollX: Short, scrollY: Short) {
+        sendQueue.offer(EmanProto.Packet.MouseEvent(EmanProto.MouseAction.SCROLL, EmanProto.MouseButton.NONE, 0f, 0f, scrollX, scrollY))
+    }
+
+    fun sendKeyEvent(ev: EmanProto.Packet.KeyEvent) {
+        sendQueue.offer(ev)
+    }
+
     fun sendText(text: String) {
         sendQueue.offer(EmanProto.Packet.TextEvent(text))
     }
 
-    fun sendKeyTap(hidCode: Int) {
-        sendQueue.offer(EmanProto.Packet.KeyEvent(EmanProto.KeyAction.DOWN, hidCode))
-        sendQueue.offer(EmanProto.Packet.KeyEvent(EmanProto.KeyAction.UP, hidCode))
+    fun sendSwitchMonitor(monitorId: Int) {
+        sendQueue.offer(EmanProto.Packet.SwitchMonitor(monitorId))
+    }
+
+    fun sendClipboard(text: String) {
+        if (text.toByteArray(Charsets.UTF_8).size <= EmanProto.MAX_CLIPBOARD_LEN) {
+            sendQueue.offer(EmanProto.Packet.ClipboardSync(text))
+        }
     }
 
     fun close(reason: String) {
         if (running.getAndSet(false)) {
-            try {
-                socket?.close()
-            } catch (_: Exception) {
-            }
+            try { socket?.close() } catch (_: Exception) {}
             detachSurface()
             onDisconnected(reason)
         }
