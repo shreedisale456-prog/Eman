@@ -1,3 +1,4 @@
+pub mod annexb;
 pub mod avcc;
 pub mod display_math;
 pub mod keymap;
@@ -52,8 +53,16 @@ impl HostService for MacHostService {
         }
     }
 
-    fn create_mirror_viewer(&self, _info: &MobileInfoMsg) -> Result<Box<dyn MirrorViewer>> {
-        Ok(Box::new(MacMirrorViewerStub))
+    fn create_mirror_viewer(&self, info: &MobileInfoMsg) -> Result<Box<dyn MirrorViewer>> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Box::new(macos_impl::MacMirrorViewer::new(info)?))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = info;
+            Ok(Box::new(MacMirrorViewerStub))
+        }
     }
 
     fn host_os(&self) -> &'static str {
@@ -449,6 +458,482 @@ mod macos_impl {
         anyhow::ensure!(sps_count > 0 && pps_count > 0 && idr_count > 0, "Missing Annex-B SPS/PPS/IDR");
         Ok(())
     }
+
+    pub fn run_bench_vt_decode(frames: usize) -> Result<()> {
+        let mut enc = MacVtEncoder::new_synthetic(EncoderConfig {
+            width: 576,
+            height: 1280,
+            fps: 60,
+            bitrate_bps: 4_000_000,
+        })?;
+        let mut conv = crate::annexb::AnnexBToAvccConverter::new();
+        let dec = unsafe { eman_mac_vt_decoder_create(std::ptr::null_mut()) };
+        anyhow::ensure!(!dec.is_null(), "eman_mac_vt_decoder_create failed");
+
+        let t0 = std::time::Instant::now();
+        let mut decoded_ok = 0usize;
+        for i in 0..frames {
+            let frame = CapturedFrame {
+                width: 576,
+                height: 1280,
+                stride: 576 * 4,
+                timestamp_us: (i as u64) * 16_667,
+                has_dirty_rects: true,
+                bgra_data: Vec::new(),
+            };
+            for pkt in enc.encode(&frame)? {
+                if let Some(avcc) = conv.convert(&pkt.annex_b_data) {
+                    let mut w = 0u32;
+                    let mut h = 0u32;
+                    let mut nz = 0u32;
+                    let rc = unsafe {
+                        eman_mac_vt_decoder_decode(
+                            dec,
+                            avcc.sps.as_ptr(),
+                            avcc.sps.len(),
+                            avcc.pps.as_ptr(),
+                            avcc.pps.len(),
+                            avcc.avcc_data.as_ptr(),
+                            avcc.avcc_data.len(),
+                            avcc.format_changed,
+                            &mut w,
+                            &mut h,
+                            &mut nz,
+                        )
+                    };
+                    if rc == 0 && w == 576 && h == 1280 && nz > 0 {
+                        decoded_ok += 1;
+                    }
+                }
+            }
+        }
+        unsafe { eman_mac_vt_decoder_destroy(dec) };
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let avg_ms = elapsed_ms / (decoded_ok.max(1) as f64);
+        println!("=== VideoToolbox Round-Trip Decode Self-Test ({frames} frames) ===");
+        println!("Decoded Valid BGRA Frames: {decoded_ok}/{frames} | Avg={avg_ms:.2} ms/frame");
+        anyhow::ensure!(
+            decoded_ok >= 25.min(frames),
+            "Expected >= 25 decoded BGRA frames, got {decoded_ok}"
+        );
+        Ok(())
+    }
+
+    type EmanMirrorEventCb = extern "C" fn(
+        *mut c_void,
+        u8,
+        f64,
+        f64,
+        i32,
+        u32,
+        u32,
+        *const std::os::raw::c_char,
+    );
+
+    unsafe extern "C" {
+        fn eman_mac_vt_decoder_create(ns_view_ptr: *mut c_void) -> *mut c_void;
+        fn eman_mac_vt_decoder_decode(
+            handle: *mut c_void,
+            sps: *const u8,
+            sps_len: usize,
+            pps: *const u8,
+            pps_len: usize,
+            avcc_data: *const u8,
+            avcc_len: usize,
+            format_changed: bool,
+            out_w: *mut u32,
+            out_h: *mut u32,
+            out_nonzero: *mut u32,
+        ) -> i32;
+        fn eman_mac_vt_decoder_destroy(handle: *mut c_void);
+        fn eman_mac_mirror_window_create(
+            device_name: *const std::os::raw::c_char,
+            win_w: u32,
+            win_h: u32,
+            cb: EmanMirrorEventCb,
+            ctx: *mut c_void,
+            out_video_view: *mut *mut c_void,
+        ) -> *mut c_void;
+        fn eman_mac_mirror_window_resize(
+            handle: *mut c_void,
+            win_w: u32,
+            win_h: u32,
+            badge: *const std::os::raw::c_char,
+            fps: u32,
+        );
+        fn eman_mac_mirror_window_destroy(handle: *mut c_void);
+        fn eman_mac_work_area(out_w: *mut u32, out_h: *mut u32);
+        fn eman_mac_clipboard_read_utf8() -> *mut std::os::raw::c_char;
+        fn eman_mac_free_cstr(p: *mut std::os::raw::c_char);
+    }
+
+    struct MacUiState {
+        win_w: std::sync::atomic::AtomicU32,
+        win_h: std::sync::atomic::AtomicU32,
+        video_w: std::sync::atomic::AtomicU32,
+        video_h: std::sync::atomic::AtomicU32,
+        should_close: std::sync::atomic::AtomicBool,
+        tx: std::sync::mpsc::Sender<eman_proto::Packet>,
+        throttler: std::sync::Mutex<eman_core::mirror_input::TouchMoveThrottler>,
+    }
+
+    extern "C" fn on_mirror_event(
+        ctx: *mut c_void,
+        kind: u8,
+        x: f64,
+        y: f64,
+        delta_y: i32,
+        key_code: u32,
+        mods: u32,
+        text_utf8: *const std::os::raw::c_char,
+    ) {
+        if ctx.is_null() {
+            return;
+        }
+        let st = unsafe { &*(ctx as *const MacUiState) };
+        let ww = st.win_w.load(std::sync::atomic::Ordering::Relaxed) as i32;
+        let wh = st.win_h.load(std::sync::atomic::Ordering::Relaxed) as i32;
+        let vw = st.video_w.load(std::sync::atomic::Ordering::Relaxed);
+        let vh = st.video_h.load(std::sync::atomic::Ordering::Relaxed);
+        let map_pt = || {
+            eman_core::mirror_input::map_client_point_to_phone(
+                x as i32,
+                y as i32,
+                ww,
+                wh,
+                36,
+                vw,
+                vh,
+            )
+        };
+        match kind {
+            1 => {
+                if let Some((nx, ny)) = map_pt() {
+                    st.throttler.lock().unwrap().reset();
+                    let _ = st.tx.send(eman_proto::Packet::MobileTouchEvent(
+                        eman_proto::MobileTouchEventMsg {
+                            action: eman_proto::MobileTouchAction::Down,
+                            pointer_id: 0,
+                            x: nx,
+                            y: ny,
+                            scroll_delta_y: 0,
+                            flags: 0,
+                        },
+                    ));
+                }
+            }
+            2 => {
+                if let Some((nx, ny)) = map_pt() {
+                    if let Some((mx, my)) = st
+                        .throttler
+                        .lock()
+                        .unwrap()
+                        .on_move(nx, ny, std::time::Instant::now())
+                    {
+                        let _ = st.tx.send(eman_proto::Packet::MobileTouchEvent(
+                            eman_proto::MobileTouchEventMsg {
+                                action: eman_proto::MobileTouchAction::Move,
+                                pointer_id: 0,
+                                x: mx,
+                                y: my,
+                                scroll_delta_y: 0,
+                                flags: 0,
+                            },
+                        ));
+                    }
+                }
+            }
+            3 => {
+                let _ = st.throttler.lock().unwrap().flush();
+                let (ux, uy) = map_pt().unwrap_or((0.5, 0.5));
+                let _ = st.tx.send(eman_proto::Packet::MobileTouchEvent(
+                    eman_proto::MobileTouchEventMsg {
+                        action: eman_proto::MobileTouchAction::Up,
+                        pointer_id: 0,
+                        x: ux,
+                        y: uy,
+                        scroll_delta_y: 0,
+                        flags: 0,
+                    },
+                ));
+            }
+            4 => {
+                let _ = st.tx.send(eman_proto::Packet::MobileTouchEvent(
+                    eman_proto::MobileTouchEventMsg {
+                        action: eman_proto::MobileTouchAction::Cancel,
+                        pointer_id: 0,
+                        x: 0.5,
+                        y: 0.5,
+                        scroll_delta_y: 0,
+                        flags: 0,
+                    },
+                ));
+            }
+            5 => {
+                let _ = st.tx.send(eman_proto::Packet::MobileNavAction(
+                    eman_proto::MobileNavActionType::Back,
+                ));
+            }
+            6 => {
+                let (sx, sy) = map_pt().unwrap_or((0.5, 0.5));
+                let _ = st.tx.send(eman_proto::Packet::MobileTouchEvent(
+                    eman_proto::MobileTouchEventMsg {
+                        action: eman_proto::MobileTouchAction::Scroll,
+                        pointer_id: 0,
+                        x: sx,
+                        y: sy,
+                        scroll_delta_y: delta_y.clamp(-1200, 1200) as i16,
+                        flags: 0,
+                    },
+                ));
+            }
+            7 => {
+                if !text_utf8.is_null() {
+                    if let Ok(s) = unsafe { std::ffi::CStr::from_ptr(text_utf8) }.to_str() {
+                        let _ = st.tx.send(eman_proto::Packet::TextEvent(s.to_string()));
+                    }
+                }
+            }
+            8 => {
+                if key_code == 53 {
+                    let _ = st.tx.send(eman_proto::Packet::MobileNavAction(
+                        eman_proto::MobileNavActionType::Back,
+                    ));
+                    return;
+                }
+                let hid = match key_code {
+                    51 => Some(0x2A), // Backspace
+                    36 => Some(0x28), // Return
+                    48 => Some(0x2B), // Tab
+                    117 => Some(0x4C), // Forward Delete
+                    123 => Some(0x50), // Left
+                    124 => Some(0x4F), // Right
+                    125 => Some(0x51), // Down
+                    126 => Some(0x52), // Up
+                    115 => Some(0x4A), // Home
+                    119 => Some(0x4D), // End
+                    0 if (mods & 1) != 0 => Some(0x04), // Cmd+A
+                    8 if (mods & 1) != 0 => Some(0x06), // Cmd+C
+                    9 if (mods & 1) != 0 => {
+                        let cptr = unsafe { eman_mac_clipboard_read_utf8() };
+                        if !cptr.is_null() {
+                            if let Ok(cs) = unsafe { std::ffi::CStr::from_ptr(cptr) }.to_str() {
+                                if cs.len() <= eman_proto::MAX_CLIPBOARD_LEN {
+                                    let _ = st.tx.send(eman_proto::Packet::ClipboardSync(cs.to_string()));
+                                }
+                            }
+                            unsafe { eman_mac_free_cstr(cptr) };
+                        }
+                        Some(0x19) // Cmd+V
+                    }
+                    7 if (mods & 1) != 0 => Some(0x1B), // Cmd+X
+                    _ => None,
+                };
+                if let Some(code) = hid {
+                    let _ = st.tx.send(eman_proto::Packet::KeyEvent(eman_proto::KeyEventMsg {
+                        action: eman_proto::KeyAction::Down,
+                        key_code: code,
+                        modifiers: mods as u8,
+                    }));
+                    let _ = st.tx.send(eman_proto::Packet::KeyEvent(eman_proto::KeyEventMsg {
+                        action: eman_proto::KeyAction::Up,
+                        key_code: code,
+                        modifiers: mods as u8,
+                    }));
+                }
+            }
+            9 => {
+                if let Ok(nav) = eman_proto::MobileNavActionType::try_from(key_code as u8) {
+                    let _ = st.tx.send(eman_proto::Packet::MobileNavAction(nav));
+                }
+            }
+            10 => {
+                st.should_close
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }
+
+    pub struct MacMirrorViewer {
+        dec: *mut c_void,
+        win: *mut c_void,
+        conv: crate::annexb::AnnexBToAvccConverter,
+        ui_state: std::sync::Arc<MacUiState>,
+        rx: std::sync::Mutex<std::sync::mpsc::Receiver<eman_proto::Packet>>,
+        badge: String,
+    }
+
+    unsafe impl Send for MacMirrorViewer {}
+
+    impl MacMirrorViewer {
+        pub fn new(info: &MobileInfoMsg) -> Result<Self> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let headless = std::env::var("CI").is_ok();
+            let (ww, wh) = if headless {
+                eman_core::compute_mirror_window_size(info.width, info.height, 1440, 900, 36)
+            } else {
+                let mut aw = 1440u32;
+                let mut ah = 900u32;
+                unsafe { eman_mac_work_area(&mut aw, &mut ah) };
+                eman_core::compute_mirror_window_size(info.width, info.height, aw, ah, 36)
+            };
+
+            let ui_state = std::sync::Arc::new(MacUiState {
+                win_w: std::sync::atomic::AtomicU32::new(ww),
+                win_h: std::sync::atomic::AtomicU32::new(wh),
+                video_w: std::sync::atomic::AtomicU32::new(info.width.max(1)),
+                video_h: std::sync::atomic::AtomicU32::new(info.height.max(1)),
+                should_close: std::sync::atomic::AtomicBool::new(false),
+                tx,
+                throttler: std::sync::Mutex::new(
+                    eman_core::mirror_input::TouchMoveThrottler::new(12),
+                ),
+            });
+
+            let (win, view_ptr) = if headless {
+                (std::ptr::null_mut(), std::ptr::null_mut())
+            } else {
+                let c_name = std::ffi::CString::new(info.device_name.as_str())
+                    .unwrap_or_else(|_| std::ffi::CString::new("Android").unwrap());
+                let mut vp: *mut c_void = std::ptr::null_mut();
+                let ctx_ptr = std::sync::Arc::as_ptr(&ui_state) as *mut c_void;
+                let w = unsafe {
+                    eman_mac_mirror_window_create(c_name.as_ptr(), ww, wh, on_mirror_event, ctx_ptr, &mut vp)
+                };
+                (w, vp)
+            };
+            let dec = unsafe { eman_mac_vt_decoder_create(view_ptr) };
+            Ok(Self {
+                dec,
+                win,
+                conv: crate::annexb::AnnexBToAvccConverter::new(),
+                ui_state,
+                rx: std::sync::Mutex::new(rx),
+                badge: if info.accessibility_ready {
+                    "Ready".into()
+                } else {
+                    "View".into()
+                },
+            })
+        }
+    }
+
+    impl MirrorViewer for MacMirrorViewer {
+        fn decoder_name(&self) -> &str {
+            "Apple VideoToolbox H.264 Decoder (VTDecompressionSession)"
+        }
+
+        fn update_mobile_info(&mut self, info: &MobileInfoMsg) -> Result<()> {
+            self.ui_state
+                .video_w
+                .store(info.width.max(1), std::sync::atomic::Ordering::Relaxed);
+            self.ui_state
+                .video_h
+                .store(info.height.max(1), std::sync::atomic::Ordering::Relaxed);
+            if info.accessibility_ready {
+                self.badge = "Ready".into();
+            }
+            if !self.win.is_null() {
+                let mut aw = 1440u32;
+                let mut ah = 900u32;
+                unsafe { eman_mac_work_area(&mut aw, &mut ah) };
+                let (ww, wh) =
+                    eman_core::compute_mirror_window_size(info.width, info.height, aw, ah, 36);
+                self.ui_state
+                    .win_w
+                    .store(ww, std::sync::atomic::Ordering::Relaxed);
+                self.ui_state
+                    .win_h
+                    .store(wh, std::sync::atomic::Ordering::Relaxed);
+                let cb = std::ffi::CString::new(self.badge.as_str()).unwrap();
+                unsafe { eman_mac_mirror_window_resize(self.win, ww, wh, cb.as_ptr(), 0) };
+            }
+            Ok(())
+        }
+
+        fn decode_and_present(
+            &mut self,
+            _timestamp_us: u64,
+            _is_keyframe: bool,
+            annex_b_data: &[u8],
+        ) -> Result<bool> {
+            if let Some(avcc) = self.conv.convert(annex_b_data) {
+                if !avcc.sps.is_empty() && !avcc.pps.is_empty() {
+                    let rc = unsafe {
+                        eman_mac_vt_decoder_decode(
+                            self.dec,
+                            avcc.sps.as_ptr(),
+                            avcc.sps.len(),
+                            avcc.pps.as_ptr(),
+                            avcc.pps.len(),
+                            avcc.avcc_data.as_ptr(),
+                            avcc.avcc_data.len(),
+                            avcc.format_changed,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    return Ok(rc == 0);
+                }
+            }
+            Ok(false)
+        }
+
+        fn update_telemetry(&mut self, fps: u32, _rtt_ms: u64) {
+            if !self.win.is_null() {
+                let ww = self.ui_state.win_w.load(std::sync::atomic::Ordering::Relaxed);
+                let wh = self.ui_state.win_h.load(std::sync::atomic::Ordering::Relaxed);
+                let cb = std::ffi::CString::new(self.badge.as_str()).unwrap();
+                unsafe { eman_mac_mirror_window_resize(self.win, ww, wh, cb.as_ptr(), fps) };
+            }
+        }
+
+        fn set_control_badge(&mut self, badge: &str) {
+            self.badge = badge.to_string();
+        }
+
+        fn drain_outbound_events(&mut self) -> Vec<eman_proto::Packet> {
+            let mut out = Vec::new();
+            let rx = self.rx.lock().unwrap();
+            while let Ok(p) = rx.try_recv() {
+                out.push(p);
+            }
+            out
+        }
+
+        fn should_close(&self) -> bool {
+            self.ui_state
+                .should_close
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn close(&mut self) {
+            self.ui_state
+                .should_close
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if !self.win.is_null() {
+                unsafe { eman_mac_mirror_window_destroy(self.win) };
+                self.win = std::ptr::null_mut();
+            }
+            if !self.dec.is_null() {
+                unsafe { eman_mac_vt_decoder_destroy(self.dec) };
+                self.dec = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl Drop for MacMirrorViewer {
+        fn drop(&mut self) {
+            self.close();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_bench_vt_decode(frames: usize) -> Result<()> {
+    macos_impl::run_bench_vt_decode(frames)
 }
 
 #[cfg(not(target_os = "macos"))]

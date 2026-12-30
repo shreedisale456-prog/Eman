@@ -1527,6 +1527,14 @@ fn main() -> Result<()> {
             .unwrap_or(30);
         return eman_mac::run_bench_vt(count);
     }
+    #[cfg(target_os = "macos")]
+    if let Some(pos) = args.iter().position(|a| a == "--bench-vt-decode") {
+        let count = args
+            .get(pos + 1)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(30);
+        return eman_mac::run_bench_vt_decode(count);
+    }
     #[cfg(target_os = "windows")]
     if let Some(pos) = args.iter().position(|a| a == "--bench") {
         let count = args

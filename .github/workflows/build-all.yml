@@ -54,6 +54,9 @@ jobs:
       - name: VideoToolbox Synthetic H.264 Self-Test (--bench-vt 30)
         working-directory: host
         run: ./target/release/eman-host --bench-vt 30
+      - name: VideoToolbox Round-Trip Decode Self-Test (--bench-vt-decode 30)
+        working-directory: host
+        run: ./target/release/eman-host --bench-vt-decode 30
       - name: Package macOS arm64 App Bundle
         run: |
           mkdir -p EmanHost.app/Contents/MacOS
@@ -66,7 +69,7 @@ jobs:
             <key>CFBundleExecutable</key><string>eman-host</string>
             <key>CFBundleIdentifier</key><string>com.eman.host</string>
             <key>CFBundleName</key><string>EmanHost</string>
-            <key>CFBundleVersion</key><string>0.4.0</string>
+            <key>CFBundleVersion</key><string>2.0.0</string>
             <key>NSLocalNetworkUsageDescription</key><string>eman discovers and streams securely to your paired Android device over local Wi-Fi.</string>
           </dict>
           </plist>
