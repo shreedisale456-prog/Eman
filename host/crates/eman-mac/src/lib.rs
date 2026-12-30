@@ -460,7 +460,7 @@ mod macos_impl {
     }
 
     pub fn run_bench_vt_decode(frames: usize) -> Result<()> {
-        let mut enc = MacVtEncoder::new_synthetic(EncoderConfig {
+        let mut enc = MacVtEncoder::new(EncoderConfig {
             width: 576,
             height: 1280,
             fps: 60,
@@ -472,6 +472,7 @@ mod macos_impl {
 
         let t0 = std::time::Instant::now();
         let mut decoded_ok = 0usize;
+        let bgra = vec![0x42u8; (576 * 1280 * 4) as usize];
         for i in 0..frames {
             let frame = CapturedFrame {
                 width: 576,
@@ -479,7 +480,7 @@ mod macos_impl {
                 stride: 576 * 4,
                 timestamp_us: (i as u64) * 16_667,
                 has_dirty_rects: true,
-                bgra_data: Vec::new(),
+                bgra_data: bgra.clone(),
             };
             for pkt in enc.encode(&frame)? {
                 if let Some(avcc) = conv.convert(&pkt.annex_b_data) {
