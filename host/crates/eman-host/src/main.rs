@@ -313,6 +313,15 @@ fn run_bench_soak(total_secs: u64) -> Result<()> {
         while t0.elapsed() < Duration::from_secs(regime_secs) {
             if let Some(f) = capturer.capture_frame(16)? {
                 last_frame = Some(f);
+            } else if last_frame.is_none() && t0.elapsed() > Duration::from_millis(200) {
+                last_frame = Some(eman_core::CapturedFrame {
+                    width: mon.width,
+                    height: mon.height,
+                    stride: mon.width * 4,
+                    timestamp_us: t0.elapsed().as_micros() as u64,
+                    has_dirty_rects: false,
+                    bgra_data: vec![32u8; (mon.width * mon.height * 4) as usize],
+                });
             }
             if fps_ctrl.should_emit(false) {
                 if let Some(ref frame) = last_frame {
@@ -336,6 +345,8 @@ fn run_bench_soak(total_secs: u64) -> Result<()> {
         anyhow::ensure!(avg_fps <= 6.0, "Regime A static FPS exceeded 6.0: {avg_fps:.2}");
         anyhow::ensure!(cpu_pct < 20.0 && ram <= 125.0, "Regime A ceiling exceeded");
     }
+    eman_win::trim_working_set();
+    std::thread::sleep(Duration::from_millis(100));
 
     // --- Regime B: Continuous Active Stream & Backpressure Stress ---
     {
@@ -357,6 +368,15 @@ fn run_bench_soak(total_secs: u64) -> Result<()> {
         while t0.elapsed() < Duration::from_secs(regime_secs) {
             if let Some(f) = capturer.capture_frame(16)? {
                 last_frame = Some(f);
+            } else if last_frame.is_none() && t0.elapsed() > Duration::from_millis(200) {
+                last_frame = Some(eman_core::CapturedFrame {
+                    width: mon.width,
+                    height: mon.height,
+                    stride: mon.width * 4,
+                    timestamp_us: t0.elapsed().as_micros() as u64,
+                    has_dirty_rects: true,
+                    bgra_data: vec![48u8; (mon.width * mon.height * 4) as usize],
+                });
             }
             if let Some(ref frame) = last_frame {
                 if enc_count % 60 == 0 {

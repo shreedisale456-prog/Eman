@@ -186,14 +186,15 @@ impl GpuColorConverter {
                 0,
             );
 
-            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: std::mem::ManuallyDrop::new(Some(self.in_view.clone())),
                 ..Default::default()
-            };
-            self.video_ctx
-                .VideoProcessorBlt(&self.processor, &self.out_view, 0, &[stream])
-                .context("VideoProcessorBlt failed")?;
+            }];
+            let blt_res = self.video_ctx
+                .VideoProcessorBlt(&self.processor, &self.out_view, 0, &streams);
+            std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+            blt_res.context("VideoProcessorBlt failed")?;
 
             self.context.CopyResource(&self.staging_nv12, &self.out_tex);
 
@@ -427,7 +428,9 @@ impl MfH264Encoder {
             let mut status = 0u32;
             let mut bufs = [out_buf];
             let res = self.transform.ProcessOutput(0, &mut bufs, &mut status);
+            let sample_opt = std::mem::ManuallyDrop::take(&mut bufs[0].pSample);
             if let Err(e) = res {
+                drop(sample_opt);
                 // MF_E_TRANSFORM_STREAM_CHANGE = 0xC00D6D61
                 if e.code().0 == 0xC00D6D61u32 as i32 {
                     if let Ok(new_mt) = self.transform.GetOutputAvailableType(0, 0) {
@@ -437,7 +440,6 @@ impl MfH264Encoder {
                 return Ok(());
             }
 
-            let sample_opt = std::mem::ManuallyDrop::into_inner(bufs[0].pSample.clone());
             if let Some(sample) = sample_opt {
                 let buffer = sample.ConvertToContiguousBuffer()?;
                 let mut ptr: *mut u8 = std::ptr::null_mut();
