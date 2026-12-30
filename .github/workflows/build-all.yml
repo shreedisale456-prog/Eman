@@ -94,11 +94,29 @@ jobs:
       - name: Run JVM Unit Tests
         working-directory: android
         run: gradle testDebugUnitTest --no-daemon
-      - name: Build Debug APK
+      - name: Build Debug & Release APKs
         working-directory: android
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug assembleRelease --no-daemon
+      - name: Sign & Verify Release APK
+        run: |
+          KEYSTORE_PATH="${{ runner.temp }}/eman-ci-release.p12"
+          keytool -genkeypair -v -keystore "$KEYSTORE_PATH" -storetype PKCS12 \
+            -storepass "eman-ci-pass-v1" -keypass "eman-ci-pass-v1" \
+            -alias eman-release -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=eman, OU=Release, O=eman, L=Local, ST=Local, C=US"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          SIGNED_APK="android/app/build/outputs/apk/release/app-release.apk"
+          "$APKSIGNER" sign --ks "$KEYSTORE_PATH" --ks-type PKCS12 --ks-pass pass:eman-ci-pass-v1 \
+            --key-pass pass:eman-ci-pass-v1 --out "$SIGNED_APK" "$UNSIGNED_APK"
+          "$APKSIGNER" verify --verbose "$SIGNED_APK"
       - uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-release-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

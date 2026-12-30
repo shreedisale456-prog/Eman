@@ -1,15 +1,20 @@
-# One-command USB Direct launcher for eman (Phase 4)
+# One-command USB Direct launcher for eman (v1.0.0)
+param([switch]$UseDebug)
 $ErrorActionPreference = "Stop"
 
 $AdbPath = "C:\Users\LENOVO\AppData\Local\Android\Sdk\platform-tools\adb.exe"
-$ApkPath = "G:\eman\artifacts\phase4\app-debug.apk"
+$ApkPath = if ($UseDebug) {
+    "G:\eman\releases\v1.0.0\eman-android-v1.0.0-debug.apk"
+} else {
+    "G:\eman\releases\v1.0.0\eman-android-v1.0.0-release.apk"
+}
 $HostExe = "G:\eman\target\release\eman-host.exe"
 
 if (-not (Test-Path $AdbPath)) {
     throw "adb.exe not found at $AdbPath"
 }
 if (-not (Test-Path $ApkPath)) {
-    throw "app-debug.apk not found at $ApkPath"
+    throw "APK not found at $ApkPath"
 }
 if (-not (Test-Path $HostExe)) {
     $HostExe = "G:\eman\target\debug\eman-host.exe"

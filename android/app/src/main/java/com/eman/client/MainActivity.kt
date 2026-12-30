@@ -58,6 +58,9 @@ import com.eman.client.input.StickyState
 import com.eman.client.input.TrackpadAction
 import com.eman.client.input.TrackpadEngine
 import com.eman.client.input.ViewportMapper
+import com.eman.client.net.DisconnectCause
+import com.eman.client.net.ReconnectDecision
+import com.eman.client.net.ReconnectPolicy
 import com.eman.client.net.TlsPinning
 import com.eman.client.proto.EmanProto
 import com.eman.client.store.PairedHostRecord
@@ -114,6 +117,7 @@ fun EmanApp() {
     var usbReady by remember { mutableStateOf(false) }
 
     var connected by remember { mutableStateOf(false) }
+    var reconnectingText by remember { mutableStateOf<String?>(null) }
     var serverInfo by remember { mutableStateOf<EmanProto.Packet.ServerInfo?>(null) }
     var bannerMsg by remember { mutableStateOf<String?>(null) }
     var showQrScanner by remember { mutableStateOf(false) }
@@ -217,8 +221,13 @@ fun EmanApp() {
             candidateAddrs = addrs,
             deviceId = store.getOrCreateDeviceId(),
             onConnected = { info ->
+                reconnectingText = null
                 serverInfo = info
                 connected = true
+            },
+            onReconnecting = { msg ->
+                modifierBar.releaseAll()
+                reconnectingText = msg
             },
             onServerInfoUpdated = { info -> serverInfo = info },
             onClipboardFromPc = { text ->
@@ -229,6 +238,7 @@ fun EmanApp() {
             },
             onDisconnected = { reason ->
                 modifierBar.releaseAll()
+                reconnectingText = null
                 connected = false
                 sessionHolder.value = null
                 bannerMsg = reason
@@ -646,6 +656,23 @@ fun EmanApp() {
                 }
             }
 
+            if (reconnectingText != null) {
+                Surface(
+                    color = SurfaceCard.copy(alpha = 0.92f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ElectricBlue),
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
+                    Text(
+                        text = reconnectingText!!,
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
+                    )
+                }
+            }
+
             if (showKeyboardBar) {
                 Surface(
                     color = SurfaceCard,
@@ -893,12 +920,15 @@ class EmanSession(
     private val candidateAddrs: List<String>,
     private val deviceId: String,
     private val onConnected: (EmanProto.Packet.ServerInfo) -> Unit,
+    private val onReconnecting: (String) -> Unit,
     private val onServerInfoUpdated: (EmanProto.Packet.ServerInfo) -> Unit,
     private val onClipboardFromPc: (String) -> Unit,
     private val onDisconnected: (String) -> Unit,
     private val onTelemetry: (Int, Long, Double) -> Unit
 ) {
     private val running = AtomicBoolean(true)
+    private val userClosed = AtomicBoolean(false)
+    private val policy = ReconnectPolicy()
     private val sendQueue = LinkedBlockingQueue<EmanProto.Packet>()
     private var socket: SSLSocket? = null
     private var codec: MediaCodec? = null
@@ -906,78 +936,98 @@ class EmanSession(
 
     fun start() {
         thread(name = "eman-tls-net") {
-            try {
-                var connectedSock: SSLSocket? = null
-                var lastErr: Exception? = null
-                for (addr in candidateAddrs) {
-                    try {
-                        connectedSock = TlsPinning.connectPinnedTls(addr, record.port, record.certSha256, 2500)
-                        break
-                    } catch (e: Exception) {
-                        lastErr = e
+            while (running.get() && !userClosed.get()) {
+                try {
+                    var connectedSock: SSLSocket? = null
+                    var lastErr: Exception? = null
+                    for (addr in candidateAddrs) {
+                        try {
+                            connectedSock = TlsPinning.connectPinnedTls(addr, record.port, record.certSha256, 2500)
+                            break
+                        } catch (e: Exception) {
+                            lastErr = e
+                        }
                     }
-                }
-                val sock = connectedSock ?: throw (lastErr ?: IllegalStateException("Unreachable"))
-                socket = sock
+                    val sock = connectedSock ?: throw (lastErr ?: IllegalStateException("Unreachable"))
+                    socket = sock
 
-                val out = BufferedOutputStream(sock.outputStream)
-                val inp = BufferedInputStream(sock.inputStream)
+                    val out = BufferedOutputStream(sock.outputStream)
+                    val inp = BufferedInputStream(sock.inputStream)
 
-                EmanProto.writePacket(out, EmanProto.Packet.AuthRequest(deviceId, record.deviceToken))
-                val authResp = EmanProto.readPacket(inp) as? EmanProto.Packet.AuthResponse
-                    ?: throw IllegalStateException("Expected AuthResponse")
-                if (!authResp.ok) throw IllegalStateException(authResp.error ?: "Auth rejected")
+                    EmanProto.writePacket(out, EmanProto.Packet.AuthRequest(deviceId, record.deviceToken))
+                    val authResp = EmanProto.readPacket(inp) as? EmanProto.Packet.AuthResponse
+                        ?: throw IllegalStateException("Expected AuthResponse")
+                    if (!authResp.ok) throw IllegalStateException(authResp.error ?: "Auth rejected")
 
-                EmanProto.writePacket(out, EmanProto.Packet.Hello(Build.MODEL ?: "Android", 1280, 720, 60))
-                val info = EmanProto.readPacket(inp) as? EmanProto.Packet.ServerInfo
-                    ?: throw IllegalStateException("Expected ServerInfo")
-                onConnected(info)
-                sendQueue.offer(EmanProto.Packet.RequestKeyframe)
+                    EmanProto.writePacket(out, EmanProto.Packet.Hello(Build.MODEL ?: "Android", 1280, 720, 60))
+                    val info = EmanProto.readPacket(inp) as? EmanProto.Packet.ServerInfo
+                        ?: throw IllegalStateException("Expected ServerInfo")
+                    policy.onReconnected()
+                    onConnected(info)
+                    sendQueue.offer(EmanProto.Packet.RequestKeyframe)
 
-                thread(name = "eman-tx") {
-                    var lastPingMs = 0L
-                    while (running.get()) {
+                    val txRunning = AtomicBoolean(true)
+                    val txThread = thread(name = "eman-tx") {
+                        var lastPingMs = 0L
+                        while (running.get() && txRunning.get()) {
+                            try {
+                                val now = System.currentTimeMillis()
+                                if (now - lastPingMs >= 1000L) {
+                                    lastPingMs = now
+                                    sendQueue.offer(EmanProto.Packet.Ping(System.nanoTime() / 1000L))
+                                }
+                                val pkt = sendQueue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+                                if (pkt != null) EmanProto.writePacket(out, pkt)
+                            } catch (_: Exception) {
+                                break
+                            }
+                        }
+                    }
+
+                    var frameCount = 0
+                    var bytesCount = 0L
+                    var lastRttMs = 0L
+                    var lastStatTime = System.currentTimeMillis()
+
+                    while (running.get() && !userClosed.get()) {
+                        when (val pkt = EmanProto.readPacket(inp)) {
+                            is EmanProto.Packet.VideoFrame -> {
+                                frameCount++
+                                bytesCount += pkt.nalData.size
+                                decodeVideoFrame(pkt)
+                            }
+                            is EmanProto.Packet.ServerInfo -> onServerInfoUpdated(pkt)
+                            is EmanProto.Packet.ClipboardSync -> onClipboardFromPc(pkt.text)
+                            is EmanProto.Packet.Pong -> {
+                                val nowUs = System.nanoTime() / 1000L
+                                lastRttMs = ((nowUs - pkt.timestampUs) / 1000L).coerceAtLeast(0L)
+                            }
+                            else -> {}
+                        }
                         val now = System.currentTimeMillis()
-                        if (now - lastPingMs >= 1000L) {
-                            lastPingMs = now
-                            sendQueue.offer(EmanProto.Packet.Ping(System.nanoTime() / 1000L))
+                        if (now - lastStatTime >= 1000L) {
+                            onTelemetry(frameCount, lastRttMs, (bytesCount * 8.0) / 1_000_000.0)
+                            frameCount = 0
+                            bytesCount = 0L
+                            lastStatTime = now
                         }
-                        val pkt = sendQueue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS)
-                        if (pkt != null) EmanProto.writePacket(out, pkt)
                     }
-                }
-
-                var frameCount = 0
-                var bytesCount = 0L
-                var lastRttMs = 0L
-                var lastStatTime = System.currentTimeMillis()
-
-                while (running.get()) {
-                    when (val pkt = EmanProto.readPacket(inp)) {
-                        is EmanProto.Packet.VideoFrame -> {
-                            frameCount++
-                            bytesCount += pkt.nalData.size
-                            decodeVideoFrame(pkt)
+                    txRunning.set(false)
+                    txThread.join(300)
+                } catch (e: Exception) {
+                    if (userClosed.get() || !running.get()) break
+                    try { socket?.close() } catch (_: Exception) {}
+                    val cause = ReconnectPolicy.classifyError(e.message)
+                    when (val dec = policy.onDisconnected(cause)) {
+                        is ReconnectDecision.Retry -> {
+                            onReconnecting("Reconnecting (${dec.attempt}/${dec.maxAttempts})...")
+                            Thread.sleep(dec.delayMs)
                         }
-                        is EmanProto.Packet.ServerInfo -> onServerInfoUpdated(pkt)
-                        is EmanProto.Packet.ClipboardSync -> onClipboardFromPc(pkt.text)
-                        is EmanProto.Packet.Pong -> {
-                            val nowUs = System.nanoTime() / 1000L
-                            lastRttMs = ((nowUs - pkt.timestampUs) / 1000L).coerceAtLeast(0L)
+                        is ReconnectDecision.ReturnHome -> {
+                            forceTeardown(dec.banner)
+                            break
                         }
-                        else -> {}
                     }
-                    val now = System.currentTimeMillis()
-                    if (now - lastStatTime >= 1000L) {
-                        onTelemetry(frameCount, lastRttMs, (bytesCount * 8.0) / 1_000_000.0)
-                        frameCount = 0
-                        bytesCount = 0L
-                        lastStatTime = now
-                    }
-                }
-            } catch (e: Exception) {
-                if (running.get()) {
-                    close("Session closed (Kill-Switch or disconnect): ${e.message ?: "disconnected"}")
                 }
             }
         }
@@ -1057,6 +1107,11 @@ class EmanSession(
     }
 
     fun close(reason: String) {
+        userClosed.set(true)
+        forceTeardown(reason)
+    }
+
+    private fun forceTeardown(reason: String) {
         if (running.getAndSet(false)) {
             try { socket?.close() } catch (_: Exception) {}
             detachSurface()

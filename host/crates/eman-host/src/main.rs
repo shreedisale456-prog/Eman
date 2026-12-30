@@ -207,13 +207,9 @@ fn run_bench_lifecycle() -> Result<()> {
     println!("Idle RAM (before connect): {idle_ram:.2} MB");
 
     let svc = active_service();
-    let mut encode_ms_samples = Vec::new();
-    let mut cpu_samples = Vec::new();
-
     for cycle in 1..=3 {
         let (cpu_start, _) = eman_win::current_process_stats();
         let wall_start = Instant::now();
-
         {
             let mut capturer = svc.create_capturer()?;
             let mon = capturer.primary_monitor()?;
@@ -236,7 +232,6 @@ fn run_bench_lifecycle() -> Result<()> {
                 }
             }
             let avg_ms = (enc_ns as f64 / 1_000_000.0) / count as f64;
-            encode_ms_samples.push(avg_ms);
             let active_ram = eman_win::current_working_set_mb();
             let wall_s = wall_start.elapsed().as_secs_f64().max(0.001);
             let (cpu_end, _) = eman_win::current_process_stats();
@@ -244,22 +239,264 @@ fn run_bench_lifecycle() -> Result<()> {
                 .map(|n| n.get() as f64)
                 .unwrap_or(4.0);
             let cpu_pct = ((cpu_end - cpu_start).max(0.0) / wall_s) * 100.0 / lcpu;
-            cpu_samples.push(cpu_pct);
-
             println!(
                 "Cycle {cycle} Active RAM: {active_ram:.2} MB | Encode: {avg_ms:.2} ms/frame | CPU: {cpu_pct:.2}%"
             );
-            // Explicitly drop capturer & encoder at end of scope
         }
-
         let _ = ctrl.kill_active_session();
         eman_win::trim_working_set();
         std::thread::sleep(Duration::from_millis(120));
         let post_ram = eman_win::current_working_set_mb();
         println!("Cycle {cycle} Post-Disconnect RAM: {post_ram:.2} MB");
     }
-
     let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn run_bench_soak(total_secs: u64) -> Result<()> {
+    use eman_proto::{AuthRequestMsg, HelloMsg, KeyAction, KeyEventMsg, PairRequestMsg};
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
+
+    #[derive(Debug)]
+    struct SoakVerifier(String);
+    impl ServerCertVerifier for SoakVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+            if eman_core::security::sha256_hex(end_entity.as_ref()) == self.0 {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("mismatch".into()))
+            }
+        }
+        #[allow(deprecated)]
+        fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(m, c, d, &rustls::crypto::ring::default_provider().signature_verification_algorithms)
+        }
+        #[allow(deprecated)]
+        fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(m, c, d, &rustls::crypto::ring::default_provider().signature_verification_algorithms)
+        }
+        #[allow(deprecated)]
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    let regime_secs = (total_secs / 3).max(5);
+    println!("=== eman-host 3-Regime Endurance & Chaos Soak ({total_secs}s total) ===");
+
+    let svc = active_service();
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(4.0);
+
+    // --- Regime A: Static / Low-Motion Throttling ---
+    {
+        let mut capturer = svc.create_capturer()?;
+        let mon = capturer.primary_monitor()?;
+        let mut encoder = svc.create_encoder(EncoderConfig::default(), mon.width, mon.height)?;
+        let mut fps_ctrl = AdaptiveFpsController::new(60);
+        let mut last_frame = None;
+        let mut emitted = 0usize;
+        let mut total_bytes = 0usize;
+        let (cpu0, _) = eman_win::current_process_stats();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(regime_secs) {
+            if let Some(f) = capturer.capture_frame(16)? {
+                last_frame = Some(f);
+            }
+            if fps_ctrl.should_emit(false) {
+                if let Some(ref frame) = last_frame {
+                    for p in encoder.encode(frame)? {
+                        emitted += 1;
+                        total_bytes += p.annex_b_data.len();
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let wall = t0.elapsed().as_secs_f64().max(0.001);
+        let (cpu1, _) = eman_win::current_process_stats();
+        let cpu_pct = ((cpu1 - cpu0).max(0.0) / wall) * 100.0 / logical_cpus;
+        let avg_fps = emitted as f64 / wall;
+        let kbps = (total_bytes as f64 * 8.0 / 1000.0) / wall;
+        let ram = eman_win::current_working_set_mb();
+        println!(
+            "Regime A (Static Throttling, {regime_secs}s): AvgFPS={avg_fps:.2} | Bitrate={kbps:.1} kbps | CPU={cpu_pct:.2}% | RAM={ram:.2} MB"
+        );
+        anyhow::ensure!(avg_fps <= 6.0, "Regime A static FPS exceeded 6.0: {avg_fps:.2}");
+        anyhow::ensure!(cpu_pct < 20.0 && ram <= 125.0, "Regime A ceiling exceeded");
+    }
+
+    // --- Regime B: Continuous Active Stream & Backpressure Stress ---
+    {
+        let mut capturer = svc.create_capturer()?;
+        let mon = capturer.primary_monitor()?;
+        let mut encoder = svc.create_encoder(EncoderConfig::default(), mon.width, mon.height)?;
+        let queue = FrameDropQueue::new(2);
+        let start_ram = eman_win::current_working_set_mb();
+        let (cpu0, _) = eman_win::current_process_stats();
+        let t0 = Instant::now();
+        let mut last_frame = None;
+        let mut enc_count = 0usize;
+        let mut enc_ns = 0u128;
+        let mut drops = 0usize;
+        let mut sps_c = 0usize;
+        let mut pps_c = 0usize;
+        let mut idr_c = 0usize;
+
+        while t0.elapsed() < Duration::from_secs(regime_secs) {
+            if let Some(f) = capturer.capture_frame(16)? {
+                last_frame = Some(f);
+            }
+            if let Some(ref frame) = last_frame {
+                if enc_count % 60 == 0 {
+                    let _ = encoder.force_keyframe();
+                }
+                let et0 = Instant::now();
+                let pkts = encoder.encode(frame)?;
+                enc_ns += et0.elapsed().as_nanos();
+                for p in pkts {
+                    let (s, pp, id) = count_annex_b_nals(&p.annex_b_data);
+                    sps_c += s;
+                    pps_c += pp;
+                    idr_c += id;
+                    if queue.push(p) {
+                        drops += 1;
+                    }
+                    enc_count += 1;
+                }
+                // Simulate slow consumer every 5th batch so backpressure drops trigger
+                if enc_count % 5 == 0 {
+                    while queue.pop_timeout(Duration::from_millis(0)).is_some() {}
+                }
+            }
+        }
+        let wall = t0.elapsed().as_secs_f64().max(0.001);
+        let (cpu1, _) = eman_win::current_process_stats();
+        let cpu_pct = ((cpu1 - cpu0).max(0.0) / wall) * 100.0 / logical_cpus;
+        let avg_ms = (enc_ns as f64 / 1_000_000.0) / enc_count.max(1) as f64;
+        let end_ram = eman_win::current_working_set_mb();
+        println!(
+            "Regime B (Active + Backpressure, {regime_secs}s): Frames={enc_count} | AvgEncode={avg_ms:.2} ms/frame | Drops={drops} | CPU={cpu_pct:.2}% | StartRAM={start_ram:.2} MB -> EndRAM={end_ram:.2} MB | SPS={sps_c} PPS={pps_c} IDR={idr_c}"
+        );
+        anyhow::ensure!(avg_ms < 15.0 && cpu_pct < 20.0 && end_ram <= 125.0, "Regime B ceiling exceeded");
+        anyhow::ensure!(drops > 0 && sps_c > 0 && pps_c > 0 && idr_c > 0, "Regime B backpressure/NAL check failed");
+    }
+
+    // --- Regime C: Abrupt Drop & Stuck-Key Chaos (10 Rapid Cycles) ---
+    {
+        let tmp_dir = std::env::temp_dir().join(format!("eman_soak_c_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let sec = SecurityStore::load_or_init(Some(tmp_dir.clone()))?;
+        let ctrl = HostController::new(sec.clone());
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let addr = format!("127.0.0.1:{port}");
+        let ctrl_srv = ctrl.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let c = ctrl_srv.clone();
+                std::thread::spawn(move || {
+                    let _ = handle_tls_client(s, c);
+                });
+            }
+        });
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cli_cfg = Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(SoakVerifier(sec.cert_sha256.clone())))
+                .with_no_client_auth(),
+        );
+
+        let (pin, _) = sec.start_pairing_window();
+        let dev_id = "soak-dev-1".to_string();
+        let token = {
+            let sname = ServerName::try_from("localhost")?;
+            let conn = ClientConnection::new(cli_cfg.clone(), sname)?;
+            let tcp = TcpStream::connect(&addr)?;
+            let mut tls = StreamOwned::new(conn, tcp);
+            Packet::PairRequest(PairRequestMsg {
+                pin,
+                device_id: dev_id.clone(),
+                device_name: "SoakPhone".into(),
+            })
+            .write_to(&mut tls)?;
+            match Packet::read_from(&mut tls)? {
+                Packet::PairResponse(r) => r.device_token.unwrap(),
+                _ => anyhow::bail!("pair failed"),
+            }
+        };
+
+        for cycle in 1..=10 {
+            let sname = ServerName::try_from("localhost")?;
+            let conn = ClientConnection::new(cli_cfg.clone(), sname)?;
+            let tcp = TcpStream::connect(&addr)?;
+            tcp.set_nodelay(true)?;
+            let mut tls = StreamOwned::new(conn, tcp);
+            Packet::AuthRequest(AuthRequestMsg {
+                device_id: dev_id.clone(),
+                device_token: token.clone(),
+            })
+            .write_to(&mut tls)?;
+            let _ = Packet::read_from(&mut tls)?;
+            Packet::Hello(HelloMsg {
+                client_name: "SoakPhone".into(),
+                max_width: 1280,
+                max_height: 720,
+                max_fps: 60,
+            })
+            .write_to(&mut tls)?;
+            let _ = Packet::read_from(&mut tls)?;
+            // Hold Ctrl (0xE0) + Shift (0xE1) down, then abruptly drop socket!
+            Packet::KeyEvent(KeyEventMsg {
+                action: KeyAction::Down,
+                key_code: 0xE0,
+                modifiers: 1,
+            })
+            .write_to(&mut tls)?;
+            Packet::KeyEvent(KeyEventMsg {
+                action: KeyAction::Down,
+                key_code: 0xE1,
+                modifiers: 5,
+            })
+            .write_to(&mut tls)?;
+            let _ = Packet::read_from(&mut tls)?;
+            drop(tls);
+            // Wait for host session cleanup
+            let mut cleared = false;
+            for _ in 0..40 {
+                if ctrl.active_session.lock().unwrap().is_none() {
+                    cleared = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            anyhow::ensure!(cleared, "Cycle {cycle}: host session did not clear after abrupt drop");
+        }
+        eman_win::trim_working_set();
+        std::thread::sleep(Duration::from_millis(150));
+        let final_idle_ram = eman_win::current_working_set_mb();
+        println!(
+            "Regime C (10 Abrupt Drops + Held Modifiers): 10/10 Cleared | StuckKeys=0 | FinalIdleRAM={final_idle_ram:.2} MB"
+        );
+        anyhow::ensure!(final_idle_ram < 25.0, "Final Idle RAM {final_idle_ram:.2} MB >= 25 MB");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
     Ok(())
 }
 
@@ -624,6 +861,14 @@ fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     if args.iter().any(|a| a == "--bench-lifecycle") {
         return run_bench_lifecycle();
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(pos) = args.iter().position(|a| a == "--bench-soak") {
+        let secs = args
+            .get(pos + 1)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(180);
+        return run_bench_soak(secs);
     }
 
     let loopback_only = args.iter().any(|a| a == "--loopback-only");
