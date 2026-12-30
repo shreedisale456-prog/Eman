@@ -63,7 +63,7 @@ fn open_clipboard_with_retry() -> Result<()> {
     }
 }
 
-fn read_clipboard_unicode() -> Result<Option<String>> {
+pub fn read_clipboard_unicode() -> Result<Option<String>> {
     open_clipboard_with_retry()?;
     let res = unsafe {
         let handle = match GetClipboardData(CF_UNICODETEXT_U32) {

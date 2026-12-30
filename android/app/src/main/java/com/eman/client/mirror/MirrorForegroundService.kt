@@ -4,6 +4,8 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -213,9 +215,35 @@ class MirrorForegroundService : Service() {
                         height = curHeight,
                         rotation = 0,
                         codec = "h264",
-                        accessibilityReady = false
+                        accessibilityReady = EmanAccessibilityBridge.isReady
                     )
                 )
+
+                EmanAccessibilityBridge.onAvailabilityChanged = { ready ->
+                    sendQueue.offer(
+                        EmanProto.Packet.MobileInfo(
+                            deviceName = Build.MODEL,
+                            width = curWidth,
+                            height = curHeight,
+                            rotation = if (curWidth > curHeight) 90 else 0,
+                            codec = "h264",
+                            accessibilityReady = ready
+                        )
+                    )
+                }
+
+                var lastRemoteClipSha: String? = null
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+                    val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+                    if (!txt.isNullOrEmpty() && txt.toByteArray(Charsets.UTF_8).size <= EmanProto.MAX_CLIPBOARD_LEN) {
+                        val sha = EmanProto.sha256Hex(txt.toByteArray(Charsets.UTF_8))
+                        if (sha != lastRemoteClipSha) {
+                            sendQueue.offer(EmanProto.Packet.ClipboardSync(txt))
+                        }
+                    }
+                }
+                Handler(Looper.getMainLooper()).post { cm.addPrimaryClipChangedListener(clipListener) }
 
                 setupEncoderAndVirtualDisplay(curWidth, curHeight)
                 MirrorRuntimeState.publish(true, hostName, 0, 0, null)
@@ -251,8 +279,22 @@ class MirrorForegroundService : Service() {
                             lastRtt = ((nowUs - pkt.timestampUs) / 1000L).coerceAtLeast(0L)
                             MirrorRuntimeState.publish(true, hostName, -1, lastRtt, null)
                         }
+                        is EmanProto.Packet.MobileTouchEvent -> EmanAccessibilityBridge.handleTouchEvent(pkt)
+                        is EmanProto.Packet.MobileNavAction -> EmanAccessibilityBridge.handleNavAction(pkt.action)
+                        is EmanProto.Packet.TextEvent -> EmanAccessibilityBridge.handleTextEvent(pkt.text)
+                        is EmanProto.Packet.KeyEvent -> EmanAccessibilityBridge.handleKeyEvent(pkt)
+                        is EmanProto.Packet.ClipboardSync -> {
+                            lastRemoteClipSha = EmanProto.sha256Hex(pkt.text.toByteArray(Charsets.UTF_8))
+                            Handler(Looper.getMainLooper()).post {
+                                cm.setPrimaryClip(ClipData.newPlainText("eman", pkt.text))
+                            }
+                        }
                         else -> {}
                     }
+                }
+                EmanAccessibilityBridge.onAvailabilityChanged = null
+                Handler(Looper.getMainLooper()).post {
+                    try { cm.removePrimaryClipChangedListener(clipListener) } catch (_: Exception) {}
                 }
                 txThread.join(300)
                 pingThread.join(300)
@@ -313,7 +355,7 @@ class MirrorForegroundService : Service() {
                     height = nh,
                     rotation = if (nw > nh) 90 else 0,
                     codec = "h264",
-                    accessibilityReady = false
+                    accessibilityReady = EmanAccessibilityBridge.isReady
                 )
             )
         }

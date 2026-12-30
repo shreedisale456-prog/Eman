@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="eman_accessibility_desc">Allows eman to inject touch gestures, scrolling, navigation, and keyboard input when mirroring your phone to your PC or Mac.</string>
+</resources>

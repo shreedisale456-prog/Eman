@@ -1,14 +1,21 @@
 use anyhow::{bail, Context, Result};
+use eman_core::mirror_input::{
+    map_client_point_to_phone, normalize_wheel_delta, win32_vk_to_hid, TouchMoveThrottler,
+};
 use eman_core::{compute_mirror_window_size, MirrorViewer};
-use eman_proto::MobileInfoMsg;
+use eman_proto::{
+    KeyAction, KeyEventMsg, MobileInfoMsg, MobileNavActionType, MobileTouchAction,
+    MobileTouchEventMsg, Packet,
+};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Instant;
 use windows::core::{Interface, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -37,9 +44,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse,
-    EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode,
-    SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH,
-    PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, ScreenToClient, SelectObject,
+    SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+    HBRUSH, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::Media::MediaFoundation::{
     ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFSample, IMFTransform,
@@ -56,13 +63,18 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowPos,
-    SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, CW_USEDEFAULT,
-    HMENU, MSG, SPI_GETWORKAREA, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_TOPMOST, WS_OVERLAPPED, WS_CAPTION, WS_SYSMENU, WS_MINIMIZEBOX, WS_VISIBLE,
+    SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, CW_USEDEFAULT, HMENU,
+    MSG, SPI_GETWORKAREA, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WM_APP, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WNDCLASSW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_DISABLED, WS_EX_TOPMOST, WS_OVERLAPPED, WS_CAPTION, WS_SYSMENU,
+    WS_MINIMIZEBOX, WS_VISIBLE,
 };
 
 const BAR_HEIGHT: i32 = 36;
@@ -72,13 +84,21 @@ const WM_EMAN_CLOSE: u32 = WM_APP + 3;
 
 struct MirrorUiState {
     device_name: Mutex<String>,
+    control_badge: Mutex<String>,
     fps: AtomicU32,
     rtt_ms: AtomicU64,
     should_close: AtomicBool,
     client_w: AtomicU32,
     client_h: AtomicU32,
+    video_w: AtomicU32,
+    video_h: AtomicU32,
     video_hwnd: Mutex<Option<usize>>,
     disconnect_rect: Mutex<RECT>,
+    nav_rects: Mutex<[RECT; 3]>,
+    events_tx: mpsc::Sender<Packet>,
+    pressed: AtomicBool,
+    last_norm_xy: Mutex<(f32, f32)>,
+    throttler: Mutex<TouchMoveThrottler>,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -212,26 +232,53 @@ unsafe extern "system" fn mirror_wnd_proc(
             let dot_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FF840A));
             let ob = SelectObject(hdc, dot_brush);
             let op = SelectObject(hdc, dot_pen);
-            let _ = Ellipse(hdc, 12, bar_top + 13, 20, bar_top + 21);
+            let _ = Ellipse(hdc, 8, bar_top + 14, 15, bar_top + 21);
             SelectObject(hdc, ob);
             SelectObject(hdc, op);
             let _ = DeleteObject(dot_brush);
             let _ = DeleteObject(dot_pen);
 
-            // Signal-red Disconnect button (#FF3B30 -> RGB(255,59,48) -> BGR 0x00303BFF)
-            let btn_w = 82;
-            let btn_rect = RECT {
-                left: (cw - btn_w - 8).max(90),
+            // Right-to-left crisp non-overlapping layout:
+            // [dot + badge/device]  [<] [O] [[]]  [FPS]  [X]
+            let disc_rect = RECT {
+                left: (cw - 30).max(160),
                 top: bar_top + 6,
-                right: (cw - 8).max(120),
+                right: (cw - 6).max(184),
                 bottom: ch - 6,
             };
-            *state.disconnect_rect.lock().unwrap() = btn_rect;
+            *state.disconnect_rect.lock().unwrap() = disc_rect;
+
+            let nav_start = (disc_rect.left - 34 - 84).max(76);
+            let mut nrects = [RECT::default(); 3];
+            for idx in 0..3 {
+                let l = nav_start + (idx as i32) * 28;
+                nrects[idx] = RECT {
+                    left: l,
+                    top: bar_top + 6,
+                    right: l + 24,
+                    bottom: ch - 6,
+                };
+            }
+            *state.nav_rects.lock().unwrap() = nrects;
+
+            let nav_brush = CreateSolidBrush(COLORREF(0x001E1E1E));
+            let nav_pen = CreatePen(PS_SOLID, 1, COLORREF(0x002E2E30));
+            let obn = SelectObject(hdc, nav_brush);
+            let opn = SelectObject(hdc, nav_pen);
+            for r in &nrects {
+                let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, 6, 6);
+            }
+            SelectObject(hdc, obn);
+            SelectObject(hdc, opn);
+            let _ = DeleteObject(nav_brush);
+            let _ = DeleteObject(nav_pen);
+
+            // Signal-red Disconnect X button (#FF3B30 -> BGR 0x00303BFF)
             let red_brush = CreateSolidBrush(COLORREF(0x00303BFF));
             let red_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00303BFF));
             let ob2 = SelectObject(hdc, red_brush);
             let op2 = SelectObject(hdc, red_pen);
-            let _ = RoundRect(hdc, btn_rect.left, btn_rect.top, btn_rect.right, btn_rect.bottom, 6, 6);
+            let _ = RoundRect(hdc, disc_rect.left, disc_rect.top, disc_rect.right, disc_rect.bottom, 6, 6);
             SelectObject(hdc, ob2);
             SelectObject(hdc, op2);
             let _ = DeleteObject(red_brush);
@@ -241,7 +288,7 @@ unsafe extern "system" fn mirror_wnd_proc(
             SetBkMode(hdc, TRANSPARENT);
             let font_face = to_wide("Segoe UI");
             let hfont = CreateFontW(
-                14,
+                13,
                 0,
                 0,
                 0,
@@ -259,22 +306,48 @@ unsafe extern "system" fn mirror_wnd_proc(
             let old_font = SelectObject(hdc, hfont);
 
             SetTextColor(hdc, COLORREF(0x00FFFFFF));
-            let mut btn_txt = to_wide("Disconnect");
-            let mut btn_tr = btn_rect;
-            DrawTextW(hdc, &mut btn_txt, &mut btn_tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            let mut x_txt = to_wide("X");
+            let mut x_tr = disc_rect;
+            DrawTextW(hdc, &mut x_txt, &mut x_tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-            let dev = state.device_name.lock().unwrap().clone();
+            let nav_labels = ["<", "O", "[]"];
+            for (idx, lbl) in nav_labels.iter().enumerate() {
+                let mut lw = to_wide(lbl);
+                let mut lr = nrects[idx];
+                DrawTextW(hdc, &mut lw, &mut lr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+
             let fps = state.fps.load(Ordering::Relaxed);
-            let rtt = state.rtt_ms.load(Ordering::Relaxed);
-            let info_str = format!("{dev}  •  {fps} fps  •  {rtt} ms");
-            let mut info_w = to_wide(&info_str);
-            let mut info_rc = RECT {
-                left: 28,
+            let mut fps_w = to_wide(&format!("{fps}f"));
+            let mut fps_rc = RECT {
+                left: nav_start + 84,
                 top: bar_top + 2,
-                right: btn_rect.left - 8,
+                right: disc_rect.left - 4,
                 bottom: ch - 2,
             };
-            SetTextColor(hdc, COLORREF(0x00E5E5E7));
+            SetTextColor(hdc, COLORREF(0x009E9EA4));
+            DrawTextW(hdc, &mut fps_w, &mut fps_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+            let badge = state.control_badge.lock().unwrap().clone();
+            let dev = state.device_name.lock().unwrap().clone();
+            let badge_color = match badge.as_str() {
+                "Ready" => COLORREF(0x0058D130), // #30D158
+                "USB" => COLORREF(0x00FF840A),   // #0A84FF
+                _ => COLORREF(0x00938E8E),       // #8E8E93
+            };
+            let left_str = if cw >= 400 {
+                format!("{badge} • {dev}")
+            } else {
+                badge
+            };
+            let mut info_w = to_wide(&left_str);
+            let mut info_rc = RECT {
+                left: 20,
+                top: bar_top + 2,
+                right: nav_start - 4,
+                bottom: ch - 2,
+            };
+            SetTextColor(hdc, badge_color);
             DrawTextW(hdc, &mut info_w, &mut info_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             SelectObject(hdc, old_font);
@@ -282,12 +355,180 @@ unsafe extern "system" fn mirror_wnd_proc(
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let cw = state.client_w.load(Ordering::Relaxed) as i32;
+            let ch = state.client_h.load(Ordering::Relaxed) as i32;
+            let vw = state.video_w.load(Ordering::Relaxed);
+            let vh = state.video_h.load(Ordering::Relaxed);
+            let _ = SetFocus(hwnd);
+            if let Some((nx, ny)) = map_client_point_to_phone(x, y, cw, ch, BAR_HEIGHT, vw, vh) {
+                SetCapture(hwnd);
+                state.pressed.store(true, Ordering::SeqCst);
+                *state.last_norm_xy.lock().unwrap() = (nx, ny);
+                state.throttler.lock().unwrap().reset();
+                let _ = state.events_tx.send(Packet::MobileTouchEvent(MobileTouchEventMsg {
+                    action: MobileTouchAction::Down,
+                    pointer_id: 0,
+                    x: nx,
+                    y: ny,
+                    scroll_delta_y: 0,
+                    flags: 0,
+                }));
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if state.pressed.load(Ordering::Relaxed) {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let cw = state.client_w.load(Ordering::Relaxed) as i32;
+                let ch = state.client_h.load(Ordering::Relaxed) as i32;
+                let vw = state.video_w.load(Ordering::Relaxed);
+                let vh = state.video_h.load(Ordering::Relaxed);
+                if let Some((nx, ny)) = map_client_point_to_phone(x, y, cw, ch, BAR_HEIGHT, vw, vh) {
+                    *state.last_norm_xy.lock().unwrap() = (nx, ny);
+                    if let Some((mx, my)) = state.throttler.lock().unwrap().on_move(nx, ny, Instant::now()) {
+                        let _ = state.events_tx.send(Packet::MobileTouchEvent(MobileTouchEventMsg {
+                            action: MobileTouchAction::Move,
+                            pointer_id: 0,
+                            x: mx,
+                            y: my,
+                            scroll_delta_y: 0,
+                            flags: 0,
+                        }));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if state.pressed.swap(false, Ordering::SeqCst) {
+                let _ = ReleaseCapture();
+                let _ = state.throttler.lock().unwrap().flush();
+                let cw = state.client_w.load(Ordering::Relaxed) as i32;
+                let ch = state.client_h.load(Ordering::Relaxed) as i32;
+                let vw = state.video_w.load(Ordering::Relaxed);
+                let vh = state.video_h.load(Ordering::Relaxed);
+                let (ux, uy) = map_client_point_to_phone(x, y, cw, ch, BAR_HEIGHT, vw, vh)
+                    .unwrap_or_else(|| *state.last_norm_xy.lock().unwrap());
+                let _ = state.events_tx.send(Packet::MobileTouchEvent(MobileTouchEventMsg {
+                    action: MobileTouchAction::Up,
+                    pointer_id: 0,
+                    x: ux,
+                    y: uy,
+                    scroll_delta_y: 0,
+                    flags: 0,
+                }));
+                return LRESULT(0);
+            }
+            let nrects = *state.nav_rects.lock().unwrap();
+            let nav_actions = [
+                MobileNavActionType::Back,
+                MobileNavActionType::Home,
+                MobileNavActionType::Recents,
+            ];
+            for (idx, r) in nrects.iter().enumerate() {
+                if x >= r.left && x <= r.right && y >= r.top && y <= r.bottom {
+                    let _ = state.events_tx.send(Packet::MobileNavAction(nav_actions[idx]));
+                    return LRESULT(0);
+                }
+            }
             let btn = *state.disconnect_rect.lock().unwrap();
             if x >= btn.left && x <= btn.right && y >= btn.top && y <= btn.bottom {
                 state.should_close.store(true, Ordering::SeqCst);
+            }
+            LRESULT(0)
+        }
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            if state.pressed.swap(false, Ordering::SeqCst) {
+                let (lx, ly) = *state.last_norm_xy.lock().unwrap();
+                let _ = state.events_tx.send(Packet::MobileTouchEvent(MobileTouchEventMsg {
+                    action: MobileTouchAction::Cancel,
+                    pointer_id: 0,
+                    x: lx,
+                    y: ly,
+                    scroll_delta_y: 0,
+                    flags: 0,
+                }));
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let cw = state.client_w.load(Ordering::Relaxed) as i32;
+            let ch = state.client_h.load(Ordering::Relaxed) as i32;
+            let vw = state.video_w.load(Ordering::Relaxed);
+            let vh = state.video_h.load(Ordering::Relaxed);
+            if map_client_point_to_phone(x, y, cw, ch, BAR_HEIGHT, vw, vh).is_some() {
+                let _ = state.events_tx.send(Packet::MobileNavAction(MobileNavActionType::Back));
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let raw_delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let cw = state.client_w.load(Ordering::Relaxed) as i32;
+            let ch = state.client_h.load(Ordering::Relaxed) as i32;
+            let vw = state.video_w.load(Ordering::Relaxed);
+            let vh = state.video_h.load(Ordering::Relaxed);
+            let (sx, sy) = map_client_point_to_phone(pt.x, pt.y, cw, ch, BAR_HEIGHT, vw, vh)
+                .unwrap_or((0.5, 0.5));
+            let _ = state.events_tx.send(Packet::MobileTouchEvent(MobileTouchEventMsg {
+                action: MobileTouchAction::Scroll,
+                pointer_id: 0,
+                x: sx,
+                y: sy,
+                scroll_delta_y: normalize_wheel_delta(raw_delta),
+                flags: 0,
+            }));
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let ch_code = wparam.0 as u32;
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            if !ctrl && ch_code >= 0x20 && ch_code != 0x7F {
+                if let Some(c) = char::from_u32(ch_code) {
+                    let _ = state.events_tx.send(Packet::TextEvent(c.to_string()));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == 0x1B {
+                let _ = state.events_tx.send(Packet::MobileNavAction(MobileNavActionType::Back));
+                return LRESULT(0);
+            }
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            if let Some((hid, mods)) = win32_vk_to_hid(vk, ctrl, alt, shift, false) {
+                if vk == 0x56 && ctrl {
+                    if let Ok(Some(clip)) = crate::clipboard::read_clipboard_unicode() {
+                        if clip.len() <= eman_proto::MAX_CLIPBOARD_LEN {
+                            let _ = state.events_tx.send(Packet::ClipboardSync(clip));
+                        }
+                    }
+                }
+                let _ = state.events_tx.send(Packet::KeyEvent(KeyEventMsg {
+                    action: KeyAction::Down,
+                    key_code: hid,
+                    modifiers: mods,
+                }));
+                let _ = state.events_tx.send(Packet::KeyEvent(KeyEventMsg {
+                    action: KeyAction::Up,
+                    key_code: hid,
+                    modifiers: mods,
+                }));
             }
             LRESULT(0)
         }
@@ -797,6 +1038,7 @@ pub struct WinMirrorViewer {
     presenter: GpuNv12Presenter,
     dst_w: u32,
     dst_h: u32,
+    events_rx: Mutex<mpsc::Receiver<Packet>>,
 }
 
 unsafe impl Send for WinMirrorViewer {}
@@ -813,16 +1055,29 @@ impl WinMirrorViewer {
         );
         let vid_w = win_w;
         let vid_h = (win_h - BAR_HEIGHT as u32).max(120);
+        let (events_tx, events_rx) = mpsc::channel::<Packet>();
 
         let ui_state = Arc::new(MirrorUiState {
             device_name: Mutex::new(info.device_name.clone()),
+            control_badge: Mutex::new(if info.accessibility_ready {
+                "Ready".into()
+            } else {
+                "View".into()
+            }),
             fps: AtomicU32::new(0),
             rtt_ms: AtomicU64::new(0),
             should_close: AtomicBool::new(false),
             client_w: AtomicU32::new(vid_w),
             client_h: AtomicU32::new(vid_h + BAR_HEIGHT as u32),
+            video_w: AtomicU32::new(info.width.max(1)),
+            video_h: AtomicU32::new(info.height.max(1)),
             video_hwnd: Mutex::new(None),
             disconnect_rect: Mutex::new(RECT::default()),
+            nav_rects: Mutex::new([RECT::default(); 3]),
+            events_tx,
+            pressed: AtomicBool::new(false),
+            last_norm_xy: Mutex::new((0.5, 0.5)),
+            throttler: Mutex::new(TouchMoveThrottler::new(12)),
         });
 
         let (tx, rx) = mpsc::channel::<Result<(usize, usize)>>();
@@ -895,7 +1150,7 @@ impl WinMirrorViewer {
                     Default::default(),
                     PCWSTR(static_cls.as_ptr()),
                     PCWSTR(empty_w.as_ptr()),
-                    WS_CHILD | WS_VISIBLE,
+                    WS_CHILD | WS_VISIBLE | WS_DISABLED,
                     0,
                     0,
                     vid_w as i32,
@@ -942,6 +1197,7 @@ impl WinMirrorViewer {
             presenter,
             dst_w: vid_w,
             dst_h: vid_h,
+            events_rx: Mutex::new(events_rx),
         })
     }
 }
@@ -953,6 +1209,11 @@ impl MirrorViewer for WinMirrorViewer {
 
     fn update_mobile_info(&mut self, info: &MobileInfoMsg) -> Result<()> {
         *self.ui_state.device_name.lock().unwrap() = info.device_name.clone();
+        self.ui_state.video_w.store(info.width.max(1), Ordering::Relaxed);
+        self.ui_state.video_h.store(info.height.max(1), Ordering::Relaxed);
+        if info.accessibility_ready {
+            *self.ui_state.control_badge.lock().unwrap() = "Ready".into();
+        }
         let (work_w, work_h) = get_work_area();
         let (win_w, win_h) = compute_mirror_window_size(
             info.width,
@@ -1006,6 +1267,27 @@ impl MirrorViewer for WinMirrorViewer {
                 LPARAM(0),
             );
         }
+    }
+
+    fn set_control_badge(&mut self, badge: &str) {
+        *self.ui_state.control_badge.lock().unwrap() = badge.to_string();
+        unsafe {
+            let _ = PostMessageW(
+                HWND(self.hwnd as *mut c_void),
+                WM_EMAN_TELEMETRY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    fn drain_outbound_events(&mut self) -> Vec<Packet> {
+        let mut out = Vec::new();
+        let rx = self.events_rx.lock().unwrap();
+        while let Ok(p) = rx.try_recv() {
+            out.push(p);
+        }
+        out
     }
 
     fn should_close(&self) -> bool {

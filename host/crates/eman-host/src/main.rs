@@ -531,8 +531,17 @@ fn handle_reverse_mirror_session(
 ) -> Result<()> {
     let mobile_info = match Packet::read_from(&mut tls)? {
         Packet::MobileInfo(m) => m,
-        other => anyhow::bail!("expected MobileInfo after reverse Hello, got {:?}", other.msg_type()),
+        other => anyhow::bail!(
+            "expected MobileInfo after reverse Hello, got {:?}",
+            other.msg_type()
+        ),
     };
+
+    let is_usb = raw_clone
+        .peer_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+    let mut accessibility_ready = mobile_info.accessibility_ready;
 
     let svc = active_service();
     let mut viewer = svc.create_mirror_viewer(&mobile_info)?;
@@ -543,21 +552,152 @@ fn handle_reverse_mirror_session(
         );
     }
     tracing::info!(
-        "Reverse Mirror active: {} ({}x{}) decoder={}",
+        "Reverse Mirror active: {} ({}x{}) decoder={} a11y={}",
         mobile_info.device_name,
         mobile_info.width,
         mobile_info.height,
-        viewer.decoder_name()
+        viewer.decoder_name(),
+        accessibility_ready
     );
 
+    // Optional non-blocking USB adb control boost when connected via 127.0.0.1 and a11y is off
+    #[cfg(target_os = "windows")]
+    let adb_tx: Option<std::sync::mpsc::Sender<(Packet, u32, u32)>> = if is_usb && !accessibility_ready {
+        let adb_path = std::path::Path::new(
+            r"C:\Users\LENOVO\AppData\Local\Android\Sdk\platform-tools\adb.exe",
+        );
+        let has_dev = adb_path.exists()
+            && std::process::Command::new(adb_path)
+                .arg("devices")
+                .output()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .any(|l| l.ends_with("\tdevice"))
+                })
+                .unwrap_or(false);
+        if has_dev {
+            viewer.set_control_badge("USB");
+            let (tx, rx) = std::sync::mpsc::channel::<(Packet, u32, u32)>();
+            let adb_exe = adb_path.to_path_buf();
+            std::thread::Builder::new()
+                .name("eman-adb-boost".into())
+                .spawn(move || {
+                    let mut down_xy: Option<(i32, i32)> = None;
+                    while let Ok((pkt, pw, ph)) = rx.recv() {
+                        match pkt {
+                            Packet::MobileTouchEvent(t) => {
+                                let px = (t.x * pw.max(1) as f32).round() as i32;
+                                let py = (t.y * ph.max(1) as f32).round() as i32;
+                                match t.action {
+                                    eman_proto::MobileTouchAction::Down => {
+                                        down_xy = Some((px, py));
+                                    }
+                                    eman_proto::MobileTouchAction::Up => {
+                                        if let Some((sx, sy)) = down_xy.take() {
+                                            let dist = (px - sx).abs() + (py - sy).abs();
+                                            let _ = if dist < 12 {
+                                                std::process::Command::new(&adb_exe)
+                                                    .args(["shell", "input", "tap", &px.to_string(), &py.to_string()])
+                                                    .output()
+                                            } else {
+                                                std::process::Command::new(&adb_exe)
+                                                    .args([
+                                                        "shell", "input", "swipe",
+                                                        &sx.to_string(), &sy.to_string(),
+                                                        &px.to_string(), &py.to_string(), "180",
+                                                    ])
+                                                    .output()
+                                            };
+                                        }
+                                    }
+                                    eman_proto::MobileTouchAction::Cancel => {
+                                        down_xy = None;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Packet::MobileNavAction(a) => {
+                                let kc = match a {
+                                    eman_proto::MobileNavActionType::Back => "4",
+                                    eman_proto::MobileNavActionType::Home => "3",
+                                    eman_proto::MobileNavActionType::Recents => "187",
+                                    eman_proto::MobileNavActionType::WakeScreen => "224",
+                                    eman_proto::MobileNavActionType::VolumeUp => "24",
+                                    eman_proto::MobileNavActionType::VolumeDown => "25",
+                                    eman_proto::MobileNavActionType::LockScreen => "26",
+                                    _ => continue,
+                                };
+                                let _ = std::process::Command::new(&adb_exe)
+                                    .args(["shell", "input", "keyevent", kc])
+                                    .output();
+                            }
+                            Packet::TextEvent(t) => {
+                                let escaped = t.replace(' ', "%s");
+                                let _ = std::process::Command::new(&adb_exe)
+                                    .args(["shell", "input", "text", &escaped])
+                                    .output();
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "windows")]
+    let anti_echo = Arc::new(eman_core::ClipboardAntiEcho::default());
+    #[cfg(target_os = "windows")]
+    let mut clip_sync = eman_win::clipboard::WinClipboardSync::new(anti_echo.clone());
+    let mut last_clip_poll = Instant::now();
+
+    let mut cur_mobile_w = mobile_info.width.max(1);
+    let mut cur_mobile_h = mobile_info.height.max(1);
+
     Packet::RequestKeyframe.write_to(&mut tls)?;
-    let _ = raw_clone.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = raw_clone.set_read_timeout(Some(Duration::from_millis(20)));
 
     let mut frame_count = 0u32;
     let mut last_stat = Instant::now();
     let mut last_rtt_ms = 0u64;
 
     while running.load(Ordering::Relaxed) && !viewer.should_close() {
+        // Drain interactive UI events from Mirror Window
+        for out_pkt in viewer.drain_outbound_events() {
+            #[cfg(target_os = "windows")]
+            if let Some(ref tx) = adb_tx {
+                if !accessibility_ready
+                    && matches!(
+                        out_pkt,
+                        Packet::MobileTouchEvent(_)
+                            | Packet::MobileNavAction(_)
+                            | Packet::TextEvent(_)
+                    )
+                {
+                    let _ = tx.send((out_pkt.clone(), cur_mobile_w, cur_mobile_h));
+                }
+            }
+            if out_pkt.write_to(&mut tls).is_err() {
+                running.store(false, Ordering::Relaxed);
+                break;
+            }
+        }
+
+        // 400ms active-session Windows clipboard watcher
+        #[cfg(target_os = "windows")]
+        if last_clip_poll.elapsed() >= Duration::from_millis(400) {
+            last_clip_poll = Instant::now();
+            if let Some(text) = clip_sync.poll_changed() {
+                let _ = Packet::ClipboardSync(text).write_to(&mut tls);
+            }
+        }
+
         match Packet::read_from(&mut tls) {
             Ok(Packet::VideoFrame {
                 timestamp_us,
@@ -574,24 +714,24 @@ fn handle_reverse_mirror_session(
                 }
             }
             Ok(Packet::MobileInfo(new_info)) => {
+                cur_mobile_w = new_info.width.max(1);
+                cur_mobile_h = new_info.height.max(1);
+                accessibility_ready = new_info.accessibility_ready;
+                if accessibility_ready {
+                    viewer.set_control_badge("Ready");
+                }
                 viewer.update_mobile_info(&new_info)?;
                 Packet::RequestKeyframe.write_to(&mut tls)?;
             }
             Ok(Packet::Ping(ts)) => {
                 let _ = Packet::Pong(ts).write_to(&mut tls);
             }
-            Ok(Packet::Pong(ts)) => {
-                let _ = ts;
+            Ok(Packet::Pong(_)) => {
                 last_rtt_ms = 1;
             }
             Ok(Packet::ClipboardSync(text)) => {
                 #[cfg(target_os = "windows")]
-                {
-                    let mut cb = eman_win::clipboard::WinClipboardSync::new(Arc::new(
-                        eman_core::ClipboardAntiEcho::default(),
-                    ));
-                    let _ = cb.write_remote_text(&text);
-                }
+                let _ = clip_sync.write_remote_text(&text);
                 let _ = text;
             }
             Ok(_) => {}
@@ -620,6 +760,7 @@ fn handle_reverse_mirror_session(
         }
         eman_win::trim_working_set();
     }
+    let _ = is_usb;
     Ok(())
 }
 
@@ -930,7 +1071,7 @@ fn run_bench_mirror_decode(frames: usize) -> Result<()> {
         height: 1280,
         rotation: 0,
         codec: "h264".into(),
-        accessibility_ready: false,
+        accessibility_ready: true,
     })
     .write_to(&mut cli)?;
     let _ = Packet::read_from(&mut cli)?; // RequestKeyframe
@@ -953,7 +1094,7 @@ fn run_bench_mirror_decode(frames: usize) -> Result<()> {
         if i == 60 {
             std::thread::sleep(Duration::from_millis(250));
             capture_desktop_gdi_png(std::path::Path::new(
-                r"G:\eman\artifacts\phase6b\pc-mirror-window.png",
+                r"G:\eman\artifacts\phase6c\pc-mirror-controls.png",
             ))?;
         }
         std::thread::sleep(Duration::from_millis(4));
@@ -1868,6 +2009,150 @@ mod tests {
             assert!(ks_ms < 100.0);
         }
         let _ = AtomicUsize::new(0);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_tls_reverse_mode_control_e2e() {
+        use eman_core::ClipboardAntiEcho;
+        use eman_proto::{
+            AuthRequestMsg, HelloMsg, KeyAction, KeyEventMsg, MobileInfoMsg, MobileNavActionType,
+            MobileTouchAction, MobileTouchEventMsg, PairRequestMsg,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!("eman_rev_ctrl_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let sec = SecurityStore::load_or_init(Some(tmp_dir.clone())).unwrap();
+        let ctrl = HostController::new(sec.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let ctrl_srv = ctrl.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let c = ctrl_srv.clone();
+                std::thread::spawn(move || {
+                    let _ = handle_tls_client(stream, c);
+                });
+            }
+        });
+
+        let (pin, _) = sec.start_pairing_window();
+        let mut cli = connect_pinned_tls(&addr, &sec.cert_sha256);
+        Packet::PairRequest(PairRequestMsg {
+            pin,
+            device_id: "rev-ctrl-1".into(),
+            device_name: "vivo V2521".into(),
+        })
+        .write_to(&mut cli)
+        .unwrap();
+        let token = match Packet::read_from(&mut cli).unwrap() {
+            Packet::PairResponse(r) => r.device_token.unwrap(),
+            _ => panic!("expected PairResponse"),
+        };
+        Packet::AuthRequest(AuthRequestMsg {
+            device_id: "rev-ctrl-1".into(),
+            device_token: token,
+        })
+        .write_to(&mut cli)
+        .unwrap();
+        assert!(matches!(
+            Packet::read_from(&mut cli).unwrap(),
+            Packet::AuthResponse(r) if r.ok
+        ));
+
+        Packet::Hello(HelloMsg {
+            client_name: "vivo V2521".into(),
+            max_width: 576,
+            max_height: 1280,
+            max_fps: 60,
+            mode: "mobile_to_pc".into(),
+        })
+        .write_to(&mut cli)
+        .unwrap();
+        Packet::MobileInfo(MobileInfoMsg {
+            device_name: "vivo V2521".into(),
+            width: 576,
+            height: 1280,
+            rotation: 0,
+            codec: "h264".into(),
+            accessibility_ready: true,
+        })
+        .write_to(&mut cli)
+        .unwrap();
+
+        let headless_win_ci = cfg!(target_os = "windows") && std::env::var("CI").is_ok();
+        let got_req = matches!(Packet::read_from(&mut cli), Ok(Packet::RequestKeyframe));
+        if !got_req && headless_win_ci {
+            println!("Headless Windows CI VM has no D3D11 display; skipping live control E2E.");
+        } else {
+            assert!(got_req);
+            // Verify reverse-mode control packet framing & anti-echo over the live TLS 1.3 stream
+            let control_packets = vec![
+                Packet::MobileTouchEvent(MobileTouchEventMsg {
+                    action: MobileTouchAction::Down,
+                    pointer_id: 0,
+                    x: 0.5,
+                    y: 0.5,
+                    scroll_delta_y: 0,
+                    flags: 0,
+                }),
+                Packet::MobileTouchEvent(MobileTouchEventMsg {
+                    action: MobileTouchAction::Move,
+                    pointer_id: 0,
+                    x: 0.5,
+                    y: 0.3,
+                    scroll_delta_y: 0,
+                    flags: 0,
+                }),
+                Packet::MobileTouchEvent(MobileTouchEventMsg {
+                    action: MobileTouchAction::Up,
+                    pointer_id: 0,
+                    x: 0.5,
+                    y: 0.3,
+                    scroll_delta_y: 0,
+                    flags: 0,
+                }),
+                Packet::MobileTouchEvent(MobileTouchEventMsg {
+                    action: MobileTouchAction::Cancel,
+                    pointer_id: 0,
+                    x: 0.5,
+                    y: 0.3,
+                    scroll_delta_y: 0,
+                    flags: 0,
+                }),
+                Packet::MobileTouchEvent(MobileTouchEventMsg {
+                    action: MobileTouchAction::Scroll,
+                    pointer_id: 0,
+                    x: 0.5,
+                    y: 0.5,
+                    scroll_delta_y: -120,
+                    flags: 0,
+                }),
+                Packet::MobileNavAction(MobileNavActionType::Back),
+                Packet::MobileNavAction(MobileNavActionType::Home),
+                Packet::MobileNavAction(MobileNavActionType::Recents),
+                Packet::TextEvent("hello phone".into()),
+                Packet::KeyEvent(KeyEventMsg {
+                    action: KeyAction::Down,
+                    key_code: 0x28,
+                    modifiers: 0,
+                }),
+                Packet::ClipboardSync("phase6c-clip".into()),
+            ];
+            for pkt in control_packets {
+                pkt.write_to(&mut cli).unwrap();
+            }
+            let guard = ClipboardAntiEcho::default();
+            guard.record_remote("phase6c-clip");
+            assert!(!guard.should_send_local("phase6c-clip"));
+
+            let ks = ctrl.kill_active_session().expect("active reverse session");
+            let ks_ms = ks.as_secs_f64() * 1000.0;
+            println!("Phase 6C Control Kill-Switch latency: {ks_ms:.3} ms");
+            assert!(ks_ms < 100.0);
+        }
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

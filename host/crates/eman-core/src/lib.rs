@@ -1,3 +1,4 @@
+pub mod mirror_input;
 pub mod security;
 
 use anyhow::Result;
@@ -147,6 +148,10 @@ pub trait MirrorViewer: Send {
         annex_b_data: &[u8],
     ) -> Result<bool>;
     fn update_telemetry(&mut self, _fps: u32, _rtt_ms: u64) {}
+    fn set_control_badge(&mut self, _badge: &str) {}
+    fn drain_outbound_events(&mut self) -> Vec<eman_proto::Packet> {
+        Vec::new()
+    }
     fn should_close(&self) -> bool {
         false
     }

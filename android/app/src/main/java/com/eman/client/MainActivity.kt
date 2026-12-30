@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
@@ -63,6 +64,7 @@ import com.eman.client.input.StickyState
 import com.eman.client.input.TrackpadAction
 import com.eman.client.input.TrackpadEngine
 import com.eman.client.input.ViewportMapper
+import com.eman.client.mirror.EmanAccessibilityBridge
 import com.eman.client.mirror.MirrorForegroundService
 import com.eman.client.mirror.MirrorRuntimeState
 import com.eman.client.net.DisconnectCause
@@ -203,6 +205,7 @@ fun EmanApp() {
     var mirrorHostName by remember { mutableStateOf("PC") }
     var mirrorFps by remember { mutableIntStateOf(0) }
     var mirrorRttMs by remember { mutableLongStateOf(0L) }
+    var a11yReady by remember { mutableStateOf(EmanAccessibilityBridge.isReady) }
     var pendingMirrorTarget by remember { mutableStateOf<Pair<PairedHostRecord, List<String>>?>(null) }
 
     DisposableEffect(Unit) {
@@ -212,6 +215,7 @@ fun EmanApp() {
             if (fps >= 0) mirrorFps = fps
             if (rtt >= 0) mirrorRttMs = rtt
             if (status != null) bannerMsg = status
+            a11yReady = EmanAccessibilityBridge.isReady
         }
         onDispose { MirrorRuntimeState.onStateChanged = null }
     }
@@ -474,27 +478,52 @@ fun EmanApp() {
                         border = BorderStroke(1.dp, ElectricBlue),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier.padding(14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(ElectricBlue))
-                                    Text("Mirroring to $mirrorHostName", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                }
-                                Text("$mirrorFps fps • $mirrorRttMs ms", color = Color(0xFFB0D4FF), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                            }
-                            Button(
-                                onClick = {
-                                    val stopIntent = Intent(context, MirrorForegroundService::class.java).apply {
-                                        action = MirrorForegroundService.ACTION_STOP
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(ElectricBlue))
+                                        Text("Mirroring to $mirrorHostName", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                                     }
-                                    context.startService(stopIntent)
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = DisconnectRed)
-                            ) { Text("Stop Mirroring", color = Color.White, fontSize = 12.sp) }
+                                    Text("$mirrorFps fps • $mirrorRttMs ms", color = Color(0xFFB0D4FF), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                                }
+                                Button(
+                                    onClick = {
+                                        val stopIntent = Intent(context, MirrorForegroundService::class.java).apply {
+                                            action = MirrorForegroundService.ACTION_STOP
+                                        }
+                                        context.startService(stopIntent)
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = DisconnectRed)
+                                ) { Text("Stop Mirroring", color = Color.White, fontSize = 12.sp) }
+                            }
+                            if (a11yReady) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(OnlineGreen))
+                                    Text("Wireless Control Ready", color = OnlineGreen, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                }
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                        },
+                                        border = BorderStroke(1.dp, BorderSubtle)
+                                    ) { Text("Enable Wireless Control", color = Color(0xFFE5E5E7), fontSize = 12.sp) }
+                                    Text(
+                                        "If blocked on Android 15, open App Info -> 3 dots -> Allow restricted settings",
+                                        color = Color(0xFF8E8E93),
+                                        fontSize = 10.sp
+                                    )
+                                }
+                            }
                         }
                     }
                 }
