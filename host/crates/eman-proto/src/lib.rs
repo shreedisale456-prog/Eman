@@ -64,6 +64,9 @@ pub enum MsgType {
     ClipboardSync = 0x23,
     Ping = 0x30,
     Pong = 0x31,
+    MobileInfo = 0x40,
+    MobileTouchEvent = 0x41,
+    MobileNavAction = 0x42,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -86,9 +89,16 @@ impl TryFrom<u8> for MsgType {
             0x23 => Ok(Self::ClipboardSync),
             0x30 => Ok(Self::Ping),
             0x31 => Ok(Self::Pong),
+            0x40 => Ok(Self::MobileInfo),
+            0x41 => Ok(Self::MobileTouchEvent),
+            0x42 => Ok(Self::MobileNavAction),
             other => Err(ProtoError::UnknownMsgType(other)),
         }
     }
+}
+
+fn default_hello_mode() -> String {
+    "pc_to_mobile".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +107,95 @@ pub struct HelloMsg {
     pub max_width: u32,
     pub max_height: u32,
     pub max_fps: u32,
+    #[serde(default = "default_hello_mode")]
+    pub mode: String,
+}
+
+impl HelloMsg {
+    pub fn is_reverse_mode(&self) -> bool {
+        self.mode == "mobile_to_pc"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileInfoMsg {
+    pub device_name: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub rotation: u32,
+    #[serde(default = "default_codec")]
+    pub codec: String,
+    #[serde(default)]
+    pub accessibility_ready: bool,
+}
+
+fn default_codec() -> String {
+    "h264".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MobileTouchAction {
+    Down = 0,
+    Move = 1,
+    Up = 2,
+    Cancel = 3,
+    Scroll = 4,
+}
+
+impl TryFrom<u8> for MobileTouchAction {
+    type Error = ProtoError;
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
+        match v {
+            0 => Ok(Self::Down),
+            1 => Ok(Self::Move),
+            2 => Ok(Self::Up),
+            3 => Ok(Self::Cancel),
+            4 => Ok(Self::Scroll),
+            _ => Err(ProtoError::InvalidEnumValue(v, "MobileTouchAction")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MobileTouchEventMsg {
+    pub action: MobileTouchAction,
+    pub pointer_id: u8,
+    pub x: f32,
+    pub y: f32,
+    pub scroll_delta_y: i16,
+    pub flags: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MobileNavActionType {
+    Back = 0,
+    Home = 1,
+    Recents = 2,
+    Notifications = 3,
+    WakeScreen = 4,
+    VolumeUp = 5,
+    VolumeDown = 6,
+    LockScreen = 7,
+}
+
+impl TryFrom<u8> for MobileNavActionType {
+    type Error = ProtoError;
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
+        match v {
+            0 => Ok(Self::Back),
+            1 => Ok(Self::Home),
+            2 => Ok(Self::Recents),
+            3 => Ok(Self::Notifications),
+            4 => Ok(Self::WakeScreen),
+            5 => Ok(Self::VolumeUp),
+            6 => Ok(Self::VolumeDown),
+            7 => Ok(Self::LockScreen),
+            _ => Err(ProtoError::InvalidEnumValue(v, "MobileNavActionType")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +353,9 @@ pub enum Packet {
     ClipboardSync(String),
     Ping(u64),
     Pong(u64),
+    MobileInfo(MobileInfoMsg),
+    MobileTouchEvent(MobileTouchEventMsg),
+    MobileNavAction(MobileNavActionType),
 }
 
 impl Packet {
@@ -274,6 +376,9 @@ impl Packet {
             Self::ClipboardSync(_) => MsgType::ClipboardSync,
             Self::Ping(_) => MsgType::Ping,
             Self::Pong(_) => MsgType::Pong,
+            Self::MobileInfo(_) => MsgType::MobileInfo,
+            Self::MobileTouchEvent(_) => MsgType::MobileTouchEvent,
+            Self::MobileNavAction(_) => MsgType::MobileNavAction,
         }
     }
 
@@ -323,6 +428,18 @@ impl Packet {
                 Ok(c.as_bytes().to_vec())
             }
             Self::Ping(ts) | Self::Pong(ts) => Ok(ts.to_be_bytes().to_vec()),
+            Self::MobileInfo(m) => Ok(serde_json::to_vec(m)?),
+            Self::MobileTouchEvent(t) => {
+                let mut buf = Vec::with_capacity(13);
+                buf.push(t.action as u8);
+                buf.push(t.pointer_id);
+                buf.extend_from_slice(&t.x.to_be_bytes());
+                buf.extend_from_slice(&t.y.to_be_bytes());
+                buf.extend_from_slice(&t.scroll_delta_y.to_be_bytes());
+                buf.push(t.flags);
+                Ok(buf)
+            }
+            Self::MobileNavAction(a) => Ok(vec![*a as u8]),
         }
     }
 
@@ -436,6 +553,36 @@ impl Packet {
                 }
                 Ok(Self::Pong(u64::from_be_bytes(payload.try_into().unwrap())))
             }
+            MsgType::MobileInfo => Ok(Self::MobileInfo(serde_json::from_slice(payload)?)),
+            MsgType::MobileTouchEvent => {
+                if payload.len() != 13 {
+                    return Err(ProtoError::InvalidPayloadLen(
+                        "MobileTouchEvent",
+                        13,
+                        payload.len(),
+                    ));
+                }
+                Ok(Self::MobileTouchEvent(MobileTouchEventMsg {
+                    action: MobileTouchAction::try_from(payload[0])?,
+                    pointer_id: payload[1],
+                    x: f32::from_be_bytes(payload[2..6].try_into().unwrap()),
+                    y: f32::from_be_bytes(payload[6..10].try_into().unwrap()),
+                    scroll_delta_y: i16::from_be_bytes(payload[10..12].try_into().unwrap()),
+                    flags: payload[12],
+                }))
+            }
+            MsgType::MobileNavAction => {
+                if payload.len() != 1 {
+                    return Err(ProtoError::InvalidPayloadLen(
+                        "MobileNavAction",
+                        1,
+                        payload.len(),
+                    ));
+                }
+                Ok(Self::MobileNavAction(MobileNavActionType::try_from(
+                    payload[0],
+                )?))
+            }
         }
     }
 
@@ -479,6 +626,7 @@ mod tests {
             max_width: 1280,
             max_height: 720,
             max_fps: 60,
+            mode: "pc_to_mobile".into(),
         });
         assert_eq!(round_trip(hello.clone()), hello);
 
@@ -605,5 +753,50 @@ mod tests {
             Packet::read_from(&mut Cursor::new(oversized)),
             Err(ProtoError::PayloadTooLarge(_))
         ));
+    }
+
+    #[test]
+    fn test_reverse_mode_packets_round_trip() {
+        // Backward compatibility: Hello JSON without "mode" defaults to pc_to_mobile
+        let legacy_json = br#"{"client_name":"Legacy","max_width":1280,"max_height":720,"max_fps":60}"#;
+        let decoded_legacy = Packet::decode_payload(MsgType::Hello, legacy_json).unwrap();
+        if let Packet::Hello(h) = decoded_legacy {
+            assert_eq!(h.mode, "pc_to_mobile");
+            assert!(!h.is_reverse_mode());
+        } else {
+            panic!("expected Hello");
+        }
+
+        let hello_rev = Packet::Hello(HelloMsg {
+            client_name: "vivo V2521".into(),
+            max_width: 576,
+            max_height: 1280,
+            max_fps: 60,
+            mode: "mobile_to_pc".into(),
+        });
+        assert_eq!(round_trip(hello_rev.clone()), hello_rev);
+
+        let minfo = Packet::MobileInfo(MobileInfoMsg {
+            device_name: "vivo V2521".into(),
+            width: 576,
+            height: 1280,
+            rotation: 0,
+            codec: "h264".into(),
+            accessibility_ready: false,
+        });
+        assert_eq!(round_trip(minfo.clone()), minfo);
+
+        let touch = Packet::MobileTouchEvent(MobileTouchEventMsg {
+            action: MobileTouchAction::Move,
+            pointer_id: 1,
+            x: 0.25,
+            y: 0.75,
+            scroll_delta_y: -120,
+            flags: 0,
+        });
+        assert_eq!(round_trip(touch.clone()), touch);
+
+        let nav = Packet::MobileNavAction(MobileNavActionType::Home);
+        assert_eq!(round_trip(nav.clone()), nav);
     }
 }

@@ -1,7 +1,7 @@
 pub mod security;
 
 use anyhow::Result;
-use eman_proto::{KeyEventMsg, MonitorInfo, MouseEventMsg};
+use eman_proto::{KeyEventMsg, MobileInfoMsg, MonitorInfo, MouseEventMsg};
 use std::collections::VecDeque;
 use std::process::Command;
 use std::sync::{Condvar, Mutex};
@@ -137,10 +137,47 @@ pub trait InputInjector: Send {
     fn release_all_keys(&mut self) -> Result<()>;
 }
 
+pub trait MirrorViewer: Send {
+    fn decoder_name(&self) -> &str;
+    fn update_mobile_info(&mut self, info: &MobileInfoMsg) -> Result<()>;
+    fn decode_and_present(
+        &mut self,
+        timestamp_us: u64,
+        is_keyframe: bool,
+        annex_b_data: &[u8],
+    ) -> Result<bool>;
+    fn update_telemetry(&mut self, _fps: u32, _rtt_ms: u64) {}
+    fn should_close(&self) -> bool {
+        false
+    }
+    fn close(&mut self) {}
+}
+
+/// Computes the client-area `(width, height)` for the floating Phone Mirror Window
+/// so the phone video fits within ~80% of the desktop work area while preserving
+/// exact aspect ratio and leaving `bar_h` pixels for the slim bottom status pill bar.
+pub fn compute_mirror_window_size(
+    mobile_w: u32,
+    mobile_h: u32,
+    work_w: u32,
+    work_h: u32,
+    bar_h: u32,
+) -> (u32, u32) {
+    let mw = mobile_w.max(1) as f64;
+    let mh = mobile_h.max(1) as f64;
+    let max_vid_w = ((work_w.max(320) as f64) * 0.80).max(240.0);
+    let max_vid_h = ((work_h.max(320) as f64) * 0.80 - (bar_h as f64)).max(240.0);
+    let scale = (max_vid_w / mw).min(max_vid_h / mh).min(1.0);
+    let vid_w = ((mw * scale).round() as u32).max(220);
+    let vid_h = ((mh * scale).round() as u32).max(220);
+    (vid_w, vid_h + bar_h)
+}
+
 pub trait HostService {
     fn create_capturer(&self) -> Result<Box<dyn ScreenCapturer>>;
     fn create_encoder(&self, cfg: EncoderConfig, src_w: u32, src_h: u32) -> Result<Box<dyn VideoEncoder>>;
     fn create_input_injector(&self) -> Result<Box<dyn InputInjector>>;
+    fn create_mirror_viewer(&self, info: &MobileInfoMsg) -> Result<Box<dyn MirrorViewer>>;
     fn host_os(&self) -> &'static str;
 }
 
@@ -324,5 +361,17 @@ mod tests {
         assert!(!guard.should_send_local("from_android"));
         assert!(guard.should_send_local("new_pc_copy"));
         assert!(!guard.should_send_local(&"x".repeat(eman_proto::MAX_CLIPBOARD_LEN + 1)));
+    }
+
+    #[test]
+    fn test_compute_mirror_window_size_portrait_and_landscape() {
+        // 1366x768 work area -> 576x1280 portrait phone should fit within ~80% height
+        let (pw, ph) = compute_mirror_window_size(576, 1280, 1366, 768, 36);
+        assert!(ph <= (768.0 * 0.82) as u32);
+        assert!(pw < ph);
+        // 1280x576 landscape phone
+        let (lw, lh) = compute_mirror_window_size(1280, 576, 1366, 768, 36);
+        assert!(lw <= (1366.0 * 0.82) as u32);
+        assert!(lw > lh);
     }
 }

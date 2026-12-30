@@ -7,12 +7,15 @@ mod encoder;
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
+pub mod mirror;
+#[cfg(windows)]
 pub mod tray;
 
 use anyhow::Result;
 use eman_core::{
-    EncoderConfig, HostService, InputInjector, ScreenCapturer, VideoEncoder,
+    EncoderConfig, HostService, InputInjector, MirrorViewer, ScreenCapturer, VideoEncoder,
 };
+use eman_proto::MobileInfoMsg;
 
 pub struct WinHostService;
 
@@ -33,6 +36,10 @@ impl HostService for WinHostService {
 
     fn create_input_injector(&self) -> Result<Box<dyn InputInjector>> {
         Ok(Box::new(input::WinInputInjector::new()?))
+    }
+
+    fn create_mirror_viewer(&self, info: &MobileInfoMsg) -> Result<Box<dyn MirrorViewer>> {
+        Ok(Box::new(mirror::WinMirrorViewer::new(info)?))
     }
 
     fn host_os(&self) -> &'static str {

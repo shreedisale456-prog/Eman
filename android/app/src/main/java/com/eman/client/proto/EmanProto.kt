@@ -34,6 +34,28 @@ object EmanProto {
         const val CLIPBOARD_SYNC: Byte = 0x23
         const val PING: Byte = 0x30
         const val PONG: Byte = 0x31
+        const val MOBILE_INFO: Byte = 0x40
+        const val MOBILE_TOUCH_EVENT: Byte = 0x41
+        const val MOBILE_NAV_ACTION: Byte = 0x42
+    }
+
+    object MobileTouchAction {
+        const val DOWN: Byte = 0
+        const val MOVE: Byte = 1
+        const val UP: Byte = 2
+        const val CANCEL: Byte = 3
+        const val SCROLL: Byte = 4
+    }
+
+    object MobileNav {
+        const val BACK: Byte = 0
+        const val HOME: Byte = 1
+        const val RECENTS: Byte = 2
+        const val NOTIFICATIONS: Byte = 3
+        const val WAKE_SCREEN: Byte = 4
+        const val VOLUME_UP: Byte = 5
+        const val VOLUME_DOWN: Byte = 6
+        const val LOCK_SCREEN: Byte = 7
     }
 
     object MouseAction {
@@ -102,7 +124,8 @@ object EmanProto {
             val clientName: String,
             val maxWidth: Int,
             val maxHeight: Int,
-            val maxFps: Int
+            val maxFps: Int,
+            val mode: String = "pc_to_mobile"
         ) : Packet()
 
         data class MonitorInfo(
@@ -172,6 +195,26 @@ object EmanProto {
         data class ClipboardSync(val text: String) : Packet()
         data class Ping(val timestampUs: Long) : Packet()
         data class Pong(val timestampUs: Long) : Packet()
+
+        data class MobileInfo(
+            val deviceName: String,
+            val width: Int,
+            val height: Int,
+            val rotation: Int = 0,
+            val codec: String = "h264",
+            val accessibilityReady: Boolean = false
+        ) : Packet()
+
+        data class MobileTouchEvent(
+            val action: Byte,
+            val pointerId: Byte,
+            val x: Float,
+            val y: Float,
+            val scrollDeltaY: Short = 0,
+            val flags: Byte = 0
+        ) : Packet()
+
+        data class MobileNavAction(val action: Byte) : Packet()
     }
 
     fun encodeFrame(packet: Packet): ByteArray {
@@ -182,6 +225,7 @@ object EmanProto {
                     put("max_width", packet.maxWidth)
                     put("max_height", packet.maxHeight)
                     put("max_fps", packet.maxFps)
+                    put("mode", packet.mode)
                 }
                 MsgType.HELLO to json.toString().toByteArray(Charsets.UTF_8)
             }
@@ -279,6 +323,28 @@ object EmanProto {
                 val buf = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(packet.timestampUs)
                 MsgType.PONG to buf.array()
             }
+            is Packet.MobileInfo -> {
+                val json = JSONObject().apply {
+                    put("device_name", packet.deviceName)
+                    put("width", packet.width)
+                    put("height", packet.height)
+                    put("rotation", packet.rotation)
+                    put("codec", packet.codec)
+                    put("accessibility_ready", packet.accessibilityReady)
+                }
+                MsgType.MOBILE_INFO to json.toString().toByteArray(Charsets.UTF_8)
+            }
+            is Packet.MobileTouchEvent -> {
+                val buf = ByteBuffer.allocate(13).order(ByteOrder.BIG_ENDIAN)
+                buf.put(packet.action)
+                buf.put(packet.pointerId)
+                buf.putFloat(packet.x)
+                buf.putFloat(packet.y)
+                buf.putShort(packet.scrollDeltaY)
+                buf.put(packet.flags)
+                MsgType.MOBILE_TOUCH_EVENT to buf.array()
+            }
+            is Packet.MobileNavAction -> MsgType.MOBILE_NAV_ACTION to byteArrayOf(packet.action)
         }
 
         require(payload.size <= MAX_PAYLOAD_LEN) { "Payload exceeds 8 MB limit" }
@@ -325,7 +391,8 @@ object EmanProto {
                     clientName = j.getString("client_name"),
                     maxWidth = j.getInt("max_width"),
                     maxHeight = j.getInt("max_height"),
-                    maxFps = j.getInt("max_fps")
+                    maxFps = j.getInt("max_fps"),
+                    mode = j.optString("mode", "pc_to_mobile").ifEmpty { "pc_to_mobile" }
                 )
             }
             MsgType.SERVER_INFO -> {
@@ -427,6 +494,33 @@ object EmanProto {
             MsgType.PONG -> {
                 require(payload.size == 8) { "Pong must be 8 bytes" }
                 Packet.Pong(ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN).long)
+            }
+            MsgType.MOBILE_INFO -> {
+                val j = JSONObject(String(payload, Charsets.UTF_8))
+                Packet.MobileInfo(
+                    deviceName = j.getString("device_name"),
+                    width = j.getInt("width"),
+                    height = j.getInt("height"),
+                    rotation = j.optInt("rotation", 0),
+                    codec = j.optString("codec", "h264"),
+                    accessibilityReady = j.optBoolean("accessibility_ready", false)
+                )
+            }
+            MsgType.MOBILE_TOUCH_EVENT -> {
+                require(payload.size == 13) { "MobileTouchEvent must be 13 bytes" }
+                val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+                Packet.MobileTouchEvent(
+                    action = bb.get(),
+                    pointerId = bb.get(),
+                    x = bb.float,
+                    y = bb.float,
+                    scrollDeltaY = bb.short,
+                    flags = bb.get()
+                )
+            }
+            MsgType.MOBILE_NAV_ACTION -> {
+                require(payload.size == 1) { "MobileNavAction must be 1 byte" }
+                Packet.MobileNavAction(payload[0])
             }
             else -> throw IllegalArgumentException("Unknown MsgType: $msgType")
         }

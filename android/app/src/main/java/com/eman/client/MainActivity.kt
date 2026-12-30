@@ -1,14 +1,17 @@
 package com.eman.client
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.media.projection.MediaProjectionManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
@@ -60,6 +63,8 @@ import com.eman.client.input.StickyState
 import com.eman.client.input.TrackpadAction
 import com.eman.client.input.TrackpadEngine
 import com.eman.client.input.ViewportMapper
+import com.eman.client.mirror.MirrorForegroundService
+import com.eman.client.mirror.MirrorRuntimeState
 import com.eman.client.net.DisconnectCause
 import com.eman.client.net.PairingTrustManager
 import com.eman.client.net.ReconnectDecision
@@ -194,6 +199,53 @@ fun EmanApp() {
 
     // Real-time NsdManager (_eman._tcp.) LAN discovery
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    var isMirroring by remember { mutableStateOf(false) }
+    var mirrorHostName by remember { mutableStateOf("PC") }
+    var mirrorFps by remember { mutableIntStateOf(0) }
+    var mirrorRttMs by remember { mutableLongStateOf(0L) }
+    var pendingMirrorTarget by remember { mutableStateOf<Pair<PairedHostRecord, List<String>>?>(null) }
+
+    DisposableEffect(Unit) {
+        MirrorRuntimeState.onStateChanged = { active, host, fps, rtt, status ->
+            isMirroring = active
+            mirrorHostName = host
+            if (fps >= 0) mirrorFps = fps
+            if (rtt >= 0) mirrorRttMs = rtt
+            if (status != null) bannerMsg = status
+        }
+        onDispose { MirrorRuntimeState.onStateChanged = null }
+    }
+
+    val mediaProjectionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val target = pendingMirrorTarget
+        pendingMirrorTarget = null
+        if (res.resultCode == Activity.RESULT_OK && res.data != null && target != null) {
+            val (rec, addrs) = target
+            val svcIntent = Intent(context, MirrorForegroundService::class.java).apply {
+                action = MirrorForegroundService.ACTION_START
+                putExtra(MirrorForegroundService.EXTRA_RESULT_CODE, res.resultCode)
+                putExtra(MirrorForegroundService.EXTRA_DATA, res.data)
+                putExtra(MirrorForegroundService.EXTRA_HOST_NAME, rec.hostName)
+                putStringArrayListExtra(MirrorForegroundService.EXTRA_HOST_ADDRS, ArrayList(addrs))
+                putExtra(MirrorForegroundService.EXTRA_PORT, rec.port)
+                putExtra(MirrorForegroundService.EXTRA_CERT_SHA, rec.certSha256)
+                putExtra(MirrorForegroundService.EXTRA_DEVICE_ID, store.getOrCreateDeviceId())
+                putExtra(MirrorForegroundService.EXTRA_DEVICE_TOKEN, rec.deviceToken)
+            }
+            ContextCompat.startForegroundService(context, svcIntent)
+        } else {
+            bannerMsg = "Screen mirroring permission denied"
+        }
+    }
+
+    fun startMirroringTo(rec: PairedHostRecord, addrs: List<String>) {
+        pendingMirrorTarget = rec to addrs
+        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
     DisposableEffect(Unit) {
         val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
         val listener = object : NsdManager.DiscoveryListener {
@@ -391,16 +443,58 @@ fun EmanApp() {
                                 Text("127.0.0.1:7420 tunnel active", color = Color(0xFFB0D4FF), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                             }
                             val firstHost = pairedHosts.firstOrNull()
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (firstHost != null) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            startMirroringTo(firstHost, listOf("127.0.0.1") + firstHost.addrs)
+                                        },
+                                        border = BorderStroke(1.dp, ElectricBlue)
+                                    ) { Text("Mirror Phone", color = Color.White, fontSize = 12.sp) }
+                                }
+                                Button(
+                                    onClick = {
+                                        if (firstHost != null) {
+                                            launchSession(firstHost, listOf("127.0.0.1") + firstHost.addrs)
+                                        } else {
+                                            showUsbPairDialog = true
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
+                                ) { Text(if (firstHost != null) "Control PC" else "Pair USB", color = Color.White, fontSize = 12.sp) }
+                            }
+                        }
+                    }
+                }
+
+                if (isMirroring) {
+                    Surface(
+                        color = SurfaceCard,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ElectricBlue),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(ElectricBlue))
+                                    Text("Mirroring to $mirrorHostName", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                }
+                                Text("$mirrorFps fps • $mirrorRttMs ms", color = Color(0xFFB0D4FF), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                            }
                             Button(
                                 onClick = {
-                                    if (firstHost != null) {
-                                        launchSession(firstHost, listOf("127.0.0.1") + firstHost.addrs)
-                                    } else {
-                                        showUsbPairDialog = true
+                                    val stopIntent = Intent(context, MirrorForegroundService::class.java).apply {
+                                        action = MirrorForegroundService.ACTION_STOP
                                     }
+                                    context.startService(stopIntent)
                                 },
-                                colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
-                            ) { Text(if (firstHost != null) "Connect USB" else "Pair USB", color = Color.White) }
+                                colors = ButtonDefaults.buttonColors(containerColor = DisconnectRed)
+                            ) { Text("Stop Mirroring", color = Color.White, fontSize = 12.sp) }
                         }
                     }
                 }
@@ -446,11 +540,22 @@ fun EmanApp() {
                                         val ipSummary = mdnsMatch?.ip ?: host.addrs.firstOrNull() ?: "127.0.0.1"
                                         Text("$ipSummary:${host.port}", color = Color(0xFF8E8E93), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                                     }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         TextButton(onClick = {
                                             store.removeHost(host.hostId)
                                             pairedHosts = store.listHosts()
-                                        }) { Text("Unpair", color = DisconnectRed, fontSize = 12.sp) }
+                                        }) { Text("Unpair", color = DisconnectRed, fontSize = 11.sp) }
+                                        OutlinedButton(
+                                            onClick = {
+                                                val ordered = buildList {
+                                                    if (usbReady) add("127.0.0.1")
+                                                    if (mdnsMatch != null) add(mdnsMatch.ip)
+                                                    addAll(host.addrs)
+                                                }.distinct()
+                                                startMirroringTo(host, ordered)
+                                            },
+                                            border = BorderStroke(1.dp, BorderSubtle)
+                                        ) { Text("Mirror Phone", color = Color.White, fontSize = 11.sp) }
                                         Button(
                                             onClick = {
                                                 val ordered = buildList {
@@ -461,7 +566,7 @@ fun EmanApp() {
                                                 launchSession(host, ordered)
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
-                                        ) { Text("Connect", color = Color.White, fontSize = 12.sp) }
+                                        ) { Text("Control PC", color = Color.White, fontSize = 11.sp) }
                                     }
                                 }
                             }

@@ -10,6 +10,9 @@
 # Keep pure-Kotlin input/viewport engines
 -keep class com.eman.client.input.** { *; }
 
+# Keep Reverse-Mode MediaProjection & H.264 mirror classes
+-keep class com.eman.client.mirror.** { *; }
+
 # Keep ZXing QR decoder
 -keep class com.google.zxing.** { *; }
 -dontwarn com.google.zxing.**

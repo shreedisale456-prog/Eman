@@ -67,6 +67,32 @@ class EmanProtoTest {
         val cb = EmanProto.Packet.ClipboardSync("hello clipboard")
         assertEquals(cb, roundTrip(cb))
 
+        val helloRev = EmanProto.Packet.Hello("vivo V2521", 576, 1280, 60, mode = "mobile_to_pc")
+        assertEquals(helloRev, roundTrip(helloRev))
+
+        val minfo = EmanProto.Packet.MobileInfo(
+            deviceName = "vivo V2521",
+            width = 576,
+            height = 1280,
+            rotation = 0,
+            codec = "h264",
+            accessibilityReady = false
+        )
+        assertEquals(minfo, roundTrip(minfo))
+
+        val touch = EmanProto.Packet.MobileTouchEvent(
+            action = EmanProto.MobileTouchAction.MOVE,
+            pointerId = 1,
+            x = 0.25f,
+            y = 0.75f,
+            scrollDeltaY = -120,
+            flags = 0
+        )
+        assertEquals(touch, roundTrip(touch))
+
+        val nav = EmanProto.Packet.MobileNavAction(EmanProto.MobileNav.HOME)
+        assertEquals(nav, roundTrip(nav))
+
         var threwCb = false
         try {
             EmanProto.encodeFrame(EmanProto.Packet.ClipboardSync("x".repeat(EmanProto.MAX_CLIPBOARD_LEN + 1)))

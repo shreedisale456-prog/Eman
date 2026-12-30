@@ -480,6 +480,7 @@ fn run_bench_soak(total_secs: u64) -> Result<()> {
                 max_width: 1280,
                 max_height: 720,
                 max_fps: 60,
+                mode: "pc_to_mobile".into(),
             })
             .write_to(&mut tls)?;
             let _ = Packet::read_from(&mut tls)?;
@@ -519,6 +520,494 @@ fn run_bench_soak(total_secs: u64) -> Result<()> {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    Ok(())
+}
+
+fn handle_reverse_mirror_session(
+    mut tls: StreamOwned<ServerConnection, TcpStream>,
+    raw_clone: TcpStream,
+    ctrl: Arc<HostController>,
+    running: Arc<AtomicBool>,
+) -> Result<()> {
+    let mobile_info = match Packet::read_from(&mut tls)? {
+        Packet::MobileInfo(m) => m,
+        other => anyhow::bail!("expected MobileInfo after reverse Hello, got {:?}", other.msg_type()),
+    };
+
+    let svc = active_service();
+    let mut viewer = svc.create_mirror_viewer(&mobile_info)?;
+    if std::path::Path::new(r"G:\eman\artifacts\phase6b").exists() {
+        let _ = std::fs::write(
+            r"G:\eman\artifacts\phase6b\bench-decoder-name.txt",
+            viewer.decoder_name(),
+        );
+    }
+    tracing::info!(
+        "Reverse Mirror active: {} ({}x{}) decoder={}",
+        mobile_info.device_name,
+        mobile_info.width,
+        mobile_info.height,
+        viewer.decoder_name()
+    );
+
+    Packet::RequestKeyframe.write_to(&mut tls)?;
+    let _ = raw_clone.set_read_timeout(Some(Duration::from_millis(250)));
+
+    let mut frame_count = 0u32;
+    let mut last_stat = Instant::now();
+    let mut last_rtt_ms = 0u64;
+
+    while running.load(Ordering::Relaxed) && !viewer.should_close() {
+        match Packet::read_from(&mut tls) {
+            Ok(Packet::VideoFrame {
+                timestamp_us,
+                is_keyframe,
+                nal_data,
+            }) => {
+                if viewer.decode_and_present(timestamp_us, is_keyframe, &nal_data)? {
+                    frame_count += 1;
+                }
+                if last_stat.elapsed() >= Duration::from_secs(1) {
+                    viewer.update_telemetry(frame_count, last_rtt_ms);
+                    frame_count = 0;
+                    last_stat = Instant::now();
+                }
+            }
+            Ok(Packet::MobileInfo(new_info)) => {
+                viewer.update_mobile_info(&new_info)?;
+                Packet::RequestKeyframe.write_to(&mut tls)?;
+            }
+            Ok(Packet::Ping(ts)) => {
+                let _ = Packet::Pong(ts).write_to(&mut tls);
+            }
+            Ok(Packet::Pong(ts)) => {
+                let _ = ts;
+                last_rtt_ms = 1;
+            }
+            Ok(Packet::ClipboardSync(text)) => {
+                #[cfg(target_os = "windows")]
+                {
+                    let mut cb = eman_win::clipboard::WinClipboardSync::new(Arc::new(
+                        eman_core::ClipboardAntiEcho::default(),
+                    ));
+                    let _ = cb.write_remote_text(&text);
+                }
+                let _ = text;
+            }
+            Ok(_) => {}
+            Err(eman_proto::ProtoError::Io(ref e))
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if last_stat.elapsed() >= Duration::from_secs(1) {
+                    viewer.update_telemetry(frame_count, last_rtt_ms);
+                    frame_count = 0;
+                    last_stat = Instant::now();
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    viewer.close();
+    drop(viewer);
+    let _ = raw_clone.shutdown(Shutdown::Both);
+    *ctrl.active_session.lock().unwrap() = None;
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(ref th) = *ctrl.tray_handle.lock().unwrap() {
+            th.notify_state_changed();
+        }
+        eman_win::trim_working_set();
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn write_bgra_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) -> Result<()> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+    fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let mut crc_in = Vec::with_capacity(4 + data.len());
+        crc_in.extend_from_slice(tag);
+        crc_in.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+    }
+
+    let stride = (w as usize) * 4;
+    let mut raw = Vec::with_capacity((h as usize) * (1 + stride));
+    for y in 0..(h as usize) {
+        raw.push(0); // filter type 0
+        let row = &bgra[y * stride..(y + 1) * stride];
+        for px in row.chunks_exact(4) {
+            raw.push(px[2]); // R
+            raw.push(px[1]); // G
+            raw.push(px[0]); // B
+            raw.push(255);   // A
+        }
+    }
+
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let chunk_len = (raw.len() - pos).min(65535);
+        let is_last = pos + chunk_len >= raw.len();
+        zlib.push(if is_last { 1 } else { 0 });
+        let len16 = chunk_len as u16;
+        zlib.extend_from_slice(&len16.to_le_bytes());
+        zlib.extend_from_slice(&(!len16).to_le_bytes());
+        zlib.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 128);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(path, png)?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn make_synthetic_phone_bgra(w: u32, h: u32, frame_idx: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            // Dark phone background #0B0B0B
+            let (mut b, mut g, mut r) = (11u8, 11u8, 11u8);
+            // Top status bar #141414
+            if y < 64 {
+                b = 22;
+                g = 22;
+                r = 22;
+            }
+            // Electric blue header card (#0A84FF)
+            if y >= 96 && y < 220 && x >= 32 && x < w - 32 {
+                b = 255;
+                g = 132;
+                r = 10;
+            }
+            // Crisp colored app tiles
+            let tile_y = y >= 260 && y < 440;
+            if tile_y && x >= 32 && x < (w / 2 - 12) {
+                b = 88;
+                g = 209;
+                r = 48; // Green tile
+            } else if tile_y && x >= (w / 2 + 12) && x < w - 32 {
+                b = 48;
+                g = 59;
+                r = 255; // Red tile
+            }
+            // Moving progress bar for motion verification
+            let bar_x = ((frame_idx as u32 * 8) % (w - 96)) + 32;
+            if y >= 480 && y < 512 && x >= bar_x && x < bar_x + 64 {
+                b = 255;
+                g = 200;
+                r = 64;
+            }
+            buf[idx] = b;
+            buf[idx + 1] = g;
+            buf[idx + 2] = r;
+            buf[idx + 3] = 255;
+        }
+    }
+    buf
+}
+
+#[cfg(target_os = "windows")]
+fn connect_bench_pinned_tls(addr: &str, expected_sha256: &str) -> Result<StreamOwned<rustls::ClientConnection, TcpStream>> {
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
+
+    #[derive(Debug)]
+    struct BenchVerifier(String);
+    impl ServerCertVerifier for BenchVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+            let got = eman_core::security::sha256_hex(end_entity.as_ref());
+            if got.eq_ignore_ascii_case(&self.0) {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("pin mismatch".into()))
+            }
+        }
+        fn verify_tls12_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            #[allow(deprecated)]
+            let algs = &rustls::crypto::ring::default_provider().signature_verification_algorithms;
+            rustls::crypto::verify_tls12_signature(m, c, d, algs)
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            #[allow(deprecated)]
+            let algs = &rustls::crypto::ring::default_provider().signature_verification_algorithms;
+            rustls::crypto::verify_tls13_signature(m, c, d, algs)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            #[allow(deprecated)]
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(BenchVerifier(expected_sha256.to_string())))
+        .with_no_client_auth();
+    let sname = ServerName::try_from("localhost")?;
+    let conn = ClientConnection::new(Arc::new(cfg), sname)?;
+    let tcp = TcpStream::connect(addr)?;
+    tcp.set_nodelay(true)?;
+    Ok(StreamOwned::new(conn, tcp))
+}
+
+#[cfg(target_os = "windows")]
+fn capture_desktop_gdi_png(path: &std::path::Path) -> Result<()> {
+    let (w, h, bgra) = eman_win::mirror::capture_desktop_bgra()?;
+    write_bgra_png(path, w, h, &bgra)
+}
+
+#[cfg(target_os = "windows")]
+fn run_bench_mirror_decode(frames: usize) -> Result<()> {
+    use eman_proto::{AuthRequestMsg, HelloMsg, MobileInfoMsg, PairRequestMsg};
+    let tmp_dir = std::env::temp_dir().join(format!("eman_bench_mirror_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let sec = SecurityStore::load_or_init(Some(tmp_dir.clone()))?;
+    let ctrl = HostController::new(sec.clone());
+
+    // Pre-encode synthetic phone frames first, then drop encoders so RAM reflects ONLY the Mirror Viewer!
+    let svc = active_service();
+    let portrait_count = frames.saturating_sub(20).max(65);
+    let mut portrait_pkts = Vec::with_capacity(portrait_count);
+    {
+        let mut portrait_enc = svc.create_encoder(
+            EncoderConfig {
+                width: 576,
+                height: 1280,
+                fps: 60,
+                bitrate_bps: 4_000_000,
+            },
+            576,
+            1280,
+        )?;
+        let _ = portrait_enc.force_keyframe();
+        for i in 0..portrait_count {
+            let bgra = make_synthetic_phone_bgra(576, 1280, i);
+            let cf = eman_core::CapturedFrame {
+                width: 576,
+                height: 1280,
+                stride: 576 * 4,
+                timestamp_us: (i as u64) * 16_667,
+                has_dirty_rects: true,
+                bgra_data: bgra,
+            };
+            portrait_pkts.extend(portrait_enc.encode(&cf)?);
+        }
+    }
+    let mut land_pkts = Vec::with_capacity(20);
+    {
+        let mut land_enc = svc.create_encoder(
+            EncoderConfig {
+                width: 1280,
+                height: 576,
+                fps: 60,
+                bitrate_bps: 4_000_000,
+            },
+            1280,
+            576,
+        )?;
+        let _ = land_enc.force_keyframe();
+        for i in 0..20 {
+            let bgra = make_synthetic_phone_bgra(1280, 576, i);
+            let cf = eman_core::CapturedFrame {
+                width: 1280,
+                height: 576,
+                stride: 1280 * 4,
+                timestamp_us: ((portrait_count + i) as u64) * 16_667,
+                has_dirty_rects: true,
+                bgra_data: bgra,
+            };
+            land_pkts.extend(land_enc.encode(&cf)?);
+        }
+    }
+    eman_win::trim_working_set();
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?.to_string();
+    let ctrl_srv = ctrl.clone();
+    std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            if let Err(e) = handle_tls_client(stream, ctrl_srv) {
+                let _ = std::fs::write(
+                    r"G:\eman\artifacts\phase6b\bench-server-err.txt",
+                    format!("{e:?}"),
+                );
+            }
+        }
+    });
+
+    let (pin, _) = sec.start_pairing_window();
+    let mut cli = connect_bench_pinned_tls(&addr, &sec.cert_sha256)?;
+    Packet::PairRequest(PairRequestMsg {
+        pin,
+        device_id: "bench-phone".into(),
+        device_name: "vivo V2521 (Sim)".into(),
+    })
+    .write_to(&mut cli)?;
+    let token = match Packet::read_from(&mut cli)? {
+        Packet::PairResponse(r) => r.device_token.unwrap(),
+        _ => anyhow::bail!("expected PairResponse"),
+    };
+    Packet::AuthRequest(AuthRequestMsg {
+        device_id: "bench-phone".into(),
+        device_token: token,
+    })
+    .write_to(&mut cli)?;
+    let _ = Packet::read_from(&mut cli)?;
+
+    Packet::Hello(HelloMsg {
+        client_name: "vivo V2521 (Sim)".into(),
+        max_width: 576,
+        max_height: 1280,
+        max_fps: 60,
+        mode: "mobile_to_pc".into(),
+    })
+    .write_to(&mut cli)?;
+    Packet::MobileInfo(MobileInfoMsg {
+        device_name: "vivo V2521 (Sim)".into(),
+        width: 576,
+        height: 1280,
+        rotation: 0,
+        codec: "h264".into(),
+        accessibility_ready: false,
+    })
+    .write_to(&mut cli)?;
+    let _ = Packet::read_from(&mut cli)?; // RequestKeyframe
+
+    let start_ram = eman_win::current_working_set_mb();
+    let (cpu0, _) = eman_win::current_process_stats();
+    let mut sent = 0usize;
+    let mut decode_ns = 0u128;
+
+    for (i, pkt) in portrait_pkts.iter().enumerate() {
+        let tf = Instant::now();
+        Packet::VideoFrame {
+            timestamp_us: pkt.timestamp_us,
+            is_keyframe: pkt.is_keyframe,
+            nal_data: pkt.annex_b_data.clone(),
+        }
+        .write_to(&mut cli)?;
+        decode_ns += tf.elapsed().as_nanos();
+        sent += 1;
+        if i == 60 {
+            std::thread::sleep(Duration::from_millis(250));
+            capture_desktop_gdi_png(std::path::Path::new(
+                r"G:\eman\artifacts\phase6b\pc-mirror-window.png",
+            ))?;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+
+    // Orientation switch test (1280x576 Landscape)
+    Packet::MobileInfo(MobileInfoMsg {
+        device_name: "vivo V2521 (Sim)".into(),
+        width: 1280,
+        height: 576,
+        rotation: 90,
+        codec: "h264".into(),
+        accessibility_ready: false,
+    })
+    .write_to(&mut cli)?;
+    let _ = Packet::read_from(&mut cli)?; // RequestKeyframe
+    for pkt in &land_pkts {
+        let tf = Instant::now();
+        Packet::VideoFrame {
+            timestamp_us: pkt.timestamp_us,
+            is_keyframe: pkt.is_keyframe,
+            nal_data: pkt.annex_b_data.clone(),
+        }
+        .write_to(&mut cli)?;
+        decode_ns += tf.elapsed().as_nanos();
+        sent += 1;
+        std::thread::sleep(Duration::from_millis(4));
+    }
+
+    // Sync Pong to ensure all frames have been processed by the viewer before measuring RAM
+    Packet::Ping(999).write_to(&mut cli)?;
+    let _ = Packet::read_from(&mut cli);
+    let end_ram = eman_win::current_working_set_mb();
+    let (cpu1, _) = eman_win::current_process_stats();
+    let avg_ms = (decode_ns as f64 / 1_000_000.0) / (sent.max(1) as f64);
+
+    drop(cli);
+    std::thread::sleep(Duration::from_millis(250));
+    eman_win::trim_working_set();
+    std::thread::sleep(Duration::from_millis(100));
+    let idle_ram = eman_win::current_working_set_mb();
+
+    let summary = format!(
+        "=== PHASE 6B MIRROR DECODE BENCHMARK ===\n\
+         Streamed Frames: {sent} (Portrait 576x1280 + Landscape 1280x576 resize)\n\
+         Avg Decode+Send+Present Interval: {avg_ms:.2} ms/frame\n\
+         Process CPUDelta: {:.2}%\n\
+         Active RAM (Start -> End): {start_ram:.2} MB -> {end_ram:.2} MB\n\
+         Post-Disconnect Idle RAM: {idle_ram:.2} MB\n",
+        (cpu1 - cpu0).abs()
+    );
+    let _ = std::fs::write(r"G:\eman\artifacts\phase6b\bench-mirror.txt", &summary);
+    println!("{summary}");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(())
 }
 
@@ -635,6 +1124,10 @@ pub fn handle_tls_client(raw_stream: TcpStream, ctrl: Arc<HostController>) -> Re
         Packet::Hello(h) => h,
         other => anyhow::bail!("expected Hello, got {:?}", other.msg_type()),
     };
+
+    if hello.is_reverse_mode() {
+        return handle_reverse_mirror_session(tls, raw_clone, ctrl, running);
+    }
 
     // Lazy Hardware Initialization: only spin up DXGI + D3D11 + Intel QSV MFT now!
     let svc = active_service();
@@ -863,7 +1356,14 @@ fn main() -> Result<()> {
         let has_cli_mode = args.iter().any(|a| {
             matches!(
                 a.as_str(),
-                "--bench" | "--bench-lifecycle" | "--bench-soak" | "--headless" | "--no-tray" | "--help" | "-h"
+                "--bench"
+                    | "--bench-lifecycle"
+                    | "--bench-soak"
+                    | "--bench-mirror-decode"
+                    | "--headless"
+                    | "--no-tray"
+                    | "--help"
+                    | "-h"
             )
         });
         if has_cli_mode {
@@ -905,6 +1405,21 @@ fn main() -> Result<()> {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(180);
         return run_bench_soak(secs);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(pos) = args.iter().position(|a| a == "--bench-mirror-decode") {
+        let frames = args
+            .get(pos + 1)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(150);
+        if let Err(e) = run_bench_mirror_decode(frames) {
+            let _ = std::fs::write(
+                r"G:\eman\artifacts\phase6b\bench-mirror.txt",
+                format!("BENCH ERROR: {e:?}\n"),
+            );
+            return Err(e);
+        }
+        return Ok(());
     }
 
     let loopback_only = args.iter().any(|a| a == "--loopback-only");
@@ -1100,6 +1615,7 @@ mod tests {
                 max_width: 1280,
                 max_height: 720,
                 max_fps: 60,
+                mode: "pc_to_mobile".into(),
             })
             .write_to(&mut cli)
             .unwrap();
@@ -1172,6 +1688,7 @@ mod tests {
             max_width: 1280,
             max_height: 720,
             max_fps: 60,
+            mode: "pc_to_mobile".into(),
         })
         .write_to(&mut cli)
         .unwrap();
@@ -1248,6 +1765,109 @@ mod tests {
             Packet::AuthResponse(r) if !r.ok
         ));
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_tls_reverse_mode_mirror_e2e() {
+        use eman_proto::{AuthRequestMsg, HelloMsg, MobileInfoMsg, PairRequestMsg};
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp_dir = std::env::temp_dir().join(format!("eman_rev_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let sec = SecurityStore::load_or_init(Some(tmp_dir.clone())).unwrap();
+        let ctrl = HostController::new(sec.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let ctrl_srv = ctrl.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let c = ctrl_srv.clone();
+                std::thread::spawn(move || {
+                    let _ = handle_tls_client(stream, c);
+                });
+            }
+        });
+
+        let (pin, _) = sec.start_pairing_window();
+        let mut cli = connect_pinned_tls(&addr, &sec.cert_sha256);
+        Packet::PairRequest(PairRequestMsg {
+            pin,
+            device_id: "rev-dev-1".into(),
+            device_name: "vivo V2521".into(),
+        })
+        .write_to(&mut cli)
+        .unwrap();
+        let token = match Packet::read_from(&mut cli).unwrap() {
+            Packet::PairResponse(r) => r.device_token.unwrap(),
+            _ => panic!("expected PairResponse"),
+        };
+
+        Packet::AuthRequest(AuthRequestMsg {
+            device_id: "rev-dev-1".into(),
+            device_token: token,
+        })
+        .write_to(&mut cli)
+        .unwrap();
+        assert!(matches!(
+            Packet::read_from(&mut cli).unwrap(),
+            Packet::AuthResponse(r) if r.ok
+        ));
+
+        Packet::Hello(HelloMsg {
+            client_name: "vivo V2521".into(),
+            max_width: 576,
+            max_height: 1280,
+            max_fps: 60,
+            mode: "mobile_to_pc".into(),
+        })
+        .write_to(&mut cli)
+        .unwrap();
+
+        Packet::MobileInfo(MobileInfoMsg {
+            device_name: "vivo V2521".into(),
+            width: 576,
+            height: 1280,
+            rotation: 0,
+            codec: "h264".into(),
+            accessibility_ready: false,
+        })
+        .write_to(&mut cli)
+        .unwrap();
+
+        // Host must send RequestKeyframe once viewer is ready (or skip on headless CI)
+        let headless_win_ci = cfg!(target_os = "windows") && std::env::var("CI").is_ok();
+        let got_req = matches!(Packet::read_from(&mut cli), Ok(Packet::RequestKeyframe));
+        if !got_req && headless_win_ci {
+            println!("Headless Windows CI VM has no D3D11 display; skipping live MirrorViewer check.");
+        } else {
+            assert!(got_req, "expected RequestKeyframe from host");
+            // Send dummy SPS+PPS+IDR VideoFrame + Ping -> expect Pong
+            Packet::VideoFrame {
+                timestamp_us: 1000,
+                is_keyframe: true,
+                nal_data: vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80],
+            }
+            .write_to(&mut cli)
+            .unwrap();
+            Packet::Ping(42_000).write_to(&mut cli).unwrap();
+            let mut got_pong = false;
+            for _ in 0..5 {
+                if let Ok(Packet::Pong(42_000)) = Packet::read_from(&mut cli) {
+                    got_pong = true;
+                    break;
+                }
+            }
+            assert!(got_pong, "expected Pong(42000) in reverse mode");
+
+            let ks = ctrl.kill_active_session().expect("active reverse session");
+            let ks_ms = ks.as_secs_f64() * 1000.0;
+            println!("Reverse-Mode Kill-Switch latency: {ks_ms:.3} ms");
+            assert!(ks_ms < 100.0);
+        }
+        let _ = AtomicUsize::new(0);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

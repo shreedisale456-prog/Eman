@@ -4,10 +4,10 @@ pub mod keymap;
 
 use anyhow::{bail, Result};
 use eman_core::{
-    CapturedFrame, EncodedPacket, EncoderConfig, HostService, InputInjector, MonitorRect,
-    ScreenCapturer, VideoEncoder,
+    CapturedFrame, EncodedPacket, EncoderConfig, HostService, InputInjector, MirrorViewer,
+    MonitorRect, ScreenCapturer, VideoEncoder,
 };
-use eman_proto::{KeyEventMsg, MonitorInfo, MouseEventMsg};
+use eman_proto::{KeyEventMsg, MobileInfoMsg, MonitorInfo, MouseEventMsg};
 #[cfg(target_os = "macos")]
 use eman_proto::{KeyAction, MouseAction};
 
@@ -50,6 +50,10 @@ impl HostService for MacHostService {
         {
             Ok(Box::new(MacInputStub))
         }
+    }
+
+    fn create_mirror_viewer(&self, _info: &MobileInfoMsg) -> Result<Box<dyn MirrorViewer>> {
+        Ok(Box::new(MacMirrorViewerStub))
     }
 
     fn host_os(&self) -> &'static str {
@@ -501,6 +505,25 @@ impl InputInjector for MacInputStub {
     }
     fn release_all_keys(&mut self) -> Result<()> {
         Ok(())
+    }
+}
+
+pub struct MacMirrorViewerStub;
+
+impl MirrorViewer for MacMirrorViewerStub {
+    fn decoder_name(&self) -> &str {
+        "Apple VideoToolbox H.264 Decoder Stub (Phase 6D)"
+    }
+    fn update_mobile_info(&mut self, _info: &MobileInfoMsg) -> Result<()> {
+        Ok(())
+    }
+    fn decode_and_present(
+        &mut self,
+        _timestamp_us: u64,
+        _is_keyframe: bool,
+        _annex_b_data: &[u8],
+    ) -> Result<bool> {
+        Ok(true)
     }
 }
 
