@@ -711,7 +711,7 @@ fun UsbPinPairSheet(
 fun ManualPairSafetySheet(
     store: PairedHostStore,
     onDismiss: () -> Unit,
-    onPaired: (PairedHostRecord) -> Unit,
+    onPaired: (Pair<PairedHostRecord, SSLSocket>) -> Unit,
     onError: (String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -805,7 +805,7 @@ fun ManualPairSafetySheet(
                             scope.launch {
                                 val portNum = port.toIntOrNull() ?: EmanProto.DEFAULT_PORT
                                 val res = withContext(Dispatchers.IO) {
-                                    runCatching { TlsPinning.connectForPairing(ip.trim(), portNum, 3500) }
+                                    runCatching { TlsPinning.connectForPairing(ip.trim(), portNum, 1500) }
                                 }
                                 busy = false
                                 res.fold(

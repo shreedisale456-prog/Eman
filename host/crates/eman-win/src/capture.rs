@@ -31,6 +31,9 @@ pub struct DxgiCapturer {
     pointer_shape: Vec<u8>,
     pointer_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     has_pointer_shape: bool,
+    last_pointer_x: i32,
+    last_pointer_y: i32,
+    last_pointer_vis: bool,
 }
 
 impl DxgiCapturer {
@@ -101,6 +104,9 @@ impl DxgiCapturer {
                 pointer_shape: Vec::new(),
                 pointer_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO::default(),
                 has_pointer_shape: false,
+                last_pointer_x: -1,
+                last_pointer_y: -1,
+                last_pointer_vis: false,
             })
         }
     }
@@ -341,8 +347,20 @@ impl ScreenCapturer for DxgiCapturer {
                 }
             }
 
-            let has_dirty_rects =
-                frame_info.TotalMetadataBufferSize > 0 || frame_info.AccumulatedFrames > 0;
+            let ptr_x = frame_info.PointerPosition.Position.x;
+            let ptr_y = frame_info.PointerPosition.Position.y;
+            let ptr_vis = frame_info.PointerPosition.Visible.as_bool();
+            let pointer_moved = frame_info.LastMouseUpdateTime != 0
+                || ptr_x != self.last_pointer_x
+                || ptr_y != self.last_pointer_y
+                || ptr_vis != self.last_pointer_vis;
+            self.last_pointer_x = ptr_x;
+            self.last_pointer_y = ptr_y;
+            self.last_pointer_vis = ptr_vis;
+
+            let has_dirty_rects = frame_info.TotalMetadataBufferSize > 0
+                || (frame_info.AccumulatedFrames > 0 && frame_info.LastPresentTime != 0)
+                || pointer_moved;
 
             let resource = match resource {
                 Some(r) => r,

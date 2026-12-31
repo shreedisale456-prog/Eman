@@ -304,6 +304,15 @@ unsafe extern "system" fn tray_wnd_proc(
             PostQuitMessage(0);
             LRESULT(0)
         }
+        0x0219 => {
+            // WM_DEVICECHANGE: DBT_DEVICEARRIVAL (0x8000) -> event-driven zero-CPU adb reverse
+            if wparam.0 == 0x8000 {
+                if let Some(ctx) = TRAY_CTX.get() {
+                    trigger_adb_reverse_debounced(ctx.port);
+                }
+            }
+            LRESULT(0)
+        }
         other => {
             if let Some(ctx) = TRAY_CTX.get() {
                 if other == ctx.show_ui_msg {
@@ -313,6 +322,26 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+    }
+}
+
+static LAST_ADB_REVERSE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn trigger_adb_reverse_debounced(port: u16) {
+    let now = eman_core::monotonic_ms();
+    let prev = LAST_ADB_REVERSE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(prev) >= 1500
+        && LAST_ADB_REVERSE_MS
+            .compare_exchange(
+                prev,
+                now,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        std::thread::spawn(move || eman_core::ensure_adb_reverse(port));
     }
 }
 
@@ -395,6 +424,7 @@ unsafe fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
 }
 
 unsafe fn open_qr_modal(ctx: &TrayContext) {
+    trigger_adb_reverse_debounced(ctx.port);
     if ctx.security.active_pin_remaining_secs().is_none() {
         let _ = ctx.security.start_pairing_window();
     }

@@ -48,15 +48,46 @@ class PairingTrustManager : X509TrustManager {
 }
 
 object TlsPinning {
+    private val contextCache = java.util.concurrent.ConcurrentHashMap<String, SSLContext>()
+    private val sharedRng by lazy { SecureRandom() }
+
+    fun prewarmAsync() {
+        Thread({
+            try {
+                val ctx = SSLContext.getInstance("TLSv1.3")
+                ctx.init(null, null, sharedRng)
+            } catch (_: Exception) {}
+        }, "eman-tls-prewarm").start()
+    }
+
+    fun cacheKey(hostId: String, certSha256: String): String =
+        "$hostId:${certSha256.lowercase()}"
+
+    fun getOrCreatePinnedContext(hostId: String, expectedCertSha256: String): SSLContext {
+        val key = cacheKey(hostId, expectedCertSha256)
+        return contextCache.getOrPut(key) {
+            val tm = PinnedSha256TrustManager(expectedCertSha256)
+            SSLContext.getInstance("TLSv1.3").apply {
+                init(null, arrayOf(tm), sharedRng)
+            }
+        }
+    }
+
+    fun cacheSize(): Int = contextCache.size
+
+    fun invalidateCachedContext(hostId: String) {
+        val prefix = "$hostId:"
+        contextCache.keys.filter { it.startsWith(prefix) }.forEach { contextCache.remove(it) }
+    }
+
     fun connectPinnedTls(
         host: String,
         port: Int,
         expectedCertSha256: String,
-        timeoutMs: Int = 3000
+        timeoutMs: Int = 600,
+        hostId: String = expectedCertSha256
     ): SSLSocket {
-        val tm = PinnedSha256TrustManager(expectedCertSha256)
-        val ctx = SSLContext.getInstance("TLSv1.3")
-        ctx.init(null, arrayOf(tm), SecureRandom())
+        val ctx = getOrCreatePinnedContext(hostId, expectedCertSha256)
         val sock = ctx.socketFactory.createSocket() as SSLSocket
         sock.enabledProtocols = arrayOf("TLSv1.3")
         sock.connect(InetSocketAddress(host, port), timeoutMs)
@@ -68,11 +99,11 @@ object TlsPinning {
     fun connectForPairing(
         host: String,
         port: Int,
-        timeoutMs: Int = 3000
+        timeoutMs: Int = 1500
     ): Pair<SSLSocket, String> {
         val tm = PairingTrustManager()
         val ctx = SSLContext.getInstance("TLSv1.3")
-        ctx.init(null, arrayOf(tm), SecureRandom())
+        ctx.init(null, arrayOf(tm), sharedRng)
         val sock = ctx.socketFactory.createSocket() as SSLSocket
         sock.enabledProtocols = arrayOf("TLSv1.3")
         sock.connect(InetSocketAddress(host, port), timeoutMs)

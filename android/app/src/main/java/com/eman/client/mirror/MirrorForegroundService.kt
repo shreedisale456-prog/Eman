@@ -24,6 +24,7 @@ import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.Surface
 import android.view.WindowManager
+import com.eman.client.net.FastConnect
 import com.eman.client.net.TlsPinning
 import com.eman.client.proto.EmanProto
 import com.eman.client.store.PairedHostRecord
@@ -179,14 +180,9 @@ class MirrorForegroundService : Service() {
 
         thread(name = "eman-reverse-net") {
             try {
-                var sock: SSLSocket? = null
-                for (addr in addrs) {
-                    try {
-                        sock = TlsPinning.connectPinnedTls(addr, port, certSha, 2500)
-                        break
-                    } catch (_: Exception) {}
+                val s = FastConnect.raceConnect(addrs) { addr, tmo ->
+                    TlsPinning.connectPinnedTls(addr, port, certSha, tmo)
                 }
-                val s = sock ?: throw IllegalStateException("Unreachable host")
                 tlsSocket = s
                 val din = BufferedInputStream(s.inputStream)
                 val dout = BufferedOutputStream(s.outputStream)

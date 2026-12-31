@@ -70,6 +70,7 @@ import com.eman.client.mirror.EmanAccessibilityBridge
 import com.eman.client.mirror.MirrorForegroundService
 import com.eman.client.mirror.MirrorRuntimeState
 import com.eman.client.net.DisconnectCause
+import com.eman.client.net.FastConnect
 import com.eman.client.net.PairingTrustManager
 import com.eman.client.net.ReconnectDecision
 import com.eman.client.net.ReconnectPolicy
@@ -120,6 +121,7 @@ data class DiscoveredHost(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        TlsPinning.prewarmAsync()
         setContent { EmanApp() }
     }
 }
@@ -286,11 +288,12 @@ fun EmanApp() {
         onDispose { try { nsd.stopServiceDiscovery(listener) } catch (_: Exception) {} }
     }
 
-    fun launchSession(rec: PairedHostRecord, addrs: List<String>) {
+    fun launchSession(rec: PairedHostRecord, addrs: List<String>, preConnectedSocket: SSLSocket? = null) {
         val sess = EmanSession(
             record = rec,
             candidateAddrs = addrs,
             deviceId = store.getOrCreateDeviceId(),
+            preConnectedSocket = preConnectedSocket,
             onConnected = { info ->
                 mainHandler.post {
                     bannerMsg = null
@@ -346,10 +349,10 @@ fun EmanApp() {
                 pairUsbPinOnly(store, pin)
             }
             result.fold(
-                onSuccess = { rec ->
+                onSuccess = { (rec, sock) ->
                     pairedHosts = store.listHosts()
                     bannerMsg = null
-                    launchSession(rec, listOf("127.0.0.1") + rec.addrs)
+                    launchSession(rec, listOf("127.0.0.1") + rec.addrs, preConnectedSocket = sock)
                 },
                 onFailure = { e -> bannerMsg = "USB Pairing failed: ${e.message}" }
             )
@@ -363,10 +366,14 @@ fun EmanApp() {
                 pairOverTls(store, addrs, port, certSha256, pin)
             }
             result.fold(
-                onSuccess = { rec ->
+                onSuccess = { (rec, sock) ->
                     pairedHosts = store.listHosts()
                     bannerMsg = null
-                    launchSession(rec, (if (usbReady) listOf("127.0.0.1") else emptyList()) + rec.addrs)
+                    launchSession(
+                        rec,
+                        (if (usbReady) listOf("127.0.0.1") else emptyList()) + rec.addrs,
+                        preConnectedSocket = sock
+                    )
                 },
                 onFailure = { e -> bannerMsg = "Pairing failed: ${e.message}" }
             )
@@ -432,6 +439,7 @@ fun EmanApp() {
                 onControlHost = { host, ordered -> launchSession(host, ordered) },
                 onMirrorHost = { host, ordered -> startMirroringTo(host, ordered) },
                 onUnpairHost = { host ->
+                    TlsPinning.invalidateCachedContext(host.hostId)
                     store.removeHost(host.hostId)
                     pairedHosts = store.listHosts()
                 },
@@ -463,11 +471,15 @@ fun EmanApp() {
                 ManualPairSafetySheet(
                     store = store,
                     onDismiss = { showManualDialog = false },
-                    onPaired = { rec ->
+                    onPaired = { (rec, sock) ->
                         showManualDialog = false
                         pairedHosts = store.listHosts()
                         bannerMsg = null
-                        launchSession(rec, (if (usbReady) listOf("127.0.0.1") else emptyList()) + rec.addrs)
+                        launchSession(
+                            rec,
+                            (if (usbReady) listOf("127.0.0.1") else emptyList()) + rec.addrs,
+                            preConnectedSocket = sock
+                        )
                     },
                     onError = { err ->
                         showManualDialog = false
@@ -1175,9 +1187,9 @@ fun QrScannerOverlay(
     }
 }
 
-private fun pairUsbPinOnly(store: PairedHostStore, pin: String): Result<PairedHostRecord> {
+private fun pairUsbPinOnly(store: PairedHostStore, pin: String): Result<Pair<PairedHostRecord, SSLSocket>> {
     return runCatching {
-        val (sock, capturedSha) = TlsPinning.connectForPairing("127.0.0.1", EmanProto.DEFAULT_PORT, 3000)
+        val (sock, capturedSha) = TlsPinning.connectForPairing("127.0.0.1", EmanProto.DEFAULT_PORT, 500)
         completePairOnSocket(store, sock, capturedSha, emptyList(), EmanProto.DEFAULT_PORT, pin).getOrThrow()
     }
 }
@@ -1189,11 +1201,11 @@ internal fun completePairOnSocket(
     addrs: List<String>,
     port: Int,
     pin: String
-): Result<PairedHostRecord> {
+): Result<Pair<PairedHostRecord, SSLSocket>> {
     return runCatching {
-        sock.use { s ->
-            val out = BufferedOutputStream(s.outputStream)
-            val inp = BufferedInputStream(s.inputStream)
+        try {
+            val out = BufferedOutputStream(sock.outputStream)
+            val inp = BufferedInputStream(sock.inputStream)
             val devId = store.getOrCreateDeviceId()
             EmanProto.writePacket(out, EmanProto.Packet.PairRequest(pin, devId, Build.MODEL ?: "Android"))
             val resp = EmanProto.readPacket(inp) as? EmanProto.Packet.PairResponse ?: error("Unexpected response")
@@ -1210,7 +1222,10 @@ internal fun completePairOnSocket(
                 deviceToken = resp.deviceToken
             )
             store.saveHost(rec)
-            rec
+            rec to sock
+        } catch (e: Exception) {
+            try { sock.close() } catch (_: Exception) {}
+            throw e
         }
     }
 }
@@ -1221,43 +1236,20 @@ private fun pairOverTls(
     port: Int,
     certSha256: String,
     pin: String
-): Result<PairedHostRecord> {
-    var lastErr: Exception? = null
-    for (addr in addrs) {
-        try {
-            val sock = TlsPinning.connectPinnedTls(addr, port, certSha256, 3000)
-            sock.use { s ->
-                val out = BufferedOutputStream(s.outputStream)
-                val inp = BufferedInputStream(s.inputStream)
-                val devId = store.getOrCreateDeviceId()
-                EmanProto.writePacket(out, EmanProto.Packet.PairRequest(pin, devId, Build.MODEL ?: "Android"))
-                val resp = EmanProto.readPacket(inp) as? EmanProto.Packet.PairResponse ?: error("Unexpected response")
-                if (!resp.ok || resp.deviceToken == null || resp.hostId == null) {
-                    error(resp.error ?: "Pairing rejected")
-                }
-                val rec = PairedHostRecord(
-                    hostId = resp.hostId,
-                    hostName = resp.hostName ?: "eman-host",
-                    hostOs = "windows",
-                    addrs = addrs.filterNot { it == "127.0.0.1" },
-                    port = port,
-                    certSha256 = certSha256,
-                    deviceToken = resp.deviceToken
-                )
-                store.saveHost(rec)
-                return Result.success(rec)
-            }
-        } catch (e: Exception) {
-            lastErr = e
+): Result<Pair<PairedHostRecord, SSLSocket>> {
+    return runCatching {
+        val sock = FastConnect.raceConnect(addrs) { addr, tmo ->
+            TlsPinning.connectPinnedTls(addr, port, certSha256, tmo)
         }
+        completePairOnSocket(store, sock, certSha256, addrs, port, pin).getOrThrow()
     }
-    return Result.failure(lastErr ?: IllegalStateException("No reachable address"))
 }
 
 class EmanSession(
     private val record: PairedHostRecord,
     private val candidateAddrs: List<String>,
     private val deviceId: String,
+    private var preConnectedSocket: SSLSocket? = null,
     private val onConnected: (EmanProto.Packet.ServerInfo) -> Unit,
     private val onReconnecting: (String) -> Unit,
     private val onServerInfoUpdated: (EmanProto.Packet.ServerInfo) -> Unit,
@@ -1277,17 +1269,11 @@ class EmanSession(
         thread(name = "eman-tls-net") {
             while (running.get() && !userClosed.get()) {
                 try {
-                    var connectedSock: SSLSocket? = null
-                    var lastErr: Exception? = null
-                    for (addr in candidateAddrs) {
-                        try {
-                            connectedSock = TlsPinning.connectPinnedTls(addr, record.port, record.certSha256, 2500)
-                            break
-                        } catch (e: Exception) {
-                            lastErr = e
-                        }
+                    val reused = preConnectedSocket
+                    preConnectedSocket = null
+                    val sock = reused ?: FastConnect.raceConnect(candidateAddrs) { addr, tmo ->
+                        TlsPinning.connectPinnedTls(addr, record.port, record.certSha256, tmo, hostId = record.hostId)
                     }
-                    val sock = connectedSock ?: throw (lastErr ?: IllegalStateException("Unreachable"))
                     socket = sock
 
                     val out = BufferedOutputStream(sock.outputStream)

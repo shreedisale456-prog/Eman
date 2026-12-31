@@ -5,7 +5,8 @@ use anyhow::Result;
 use eman_proto::{KeyEventMsg, MobileInfoMsg, MonitorInfo, MouseEventMsg};
 use std::collections::VecDeque;
 use std::process::Command;
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,40 +262,101 @@ impl FrameDropQueue {
     }
 }
 
-/// Static-screen FPS throttling controller:
-/// Drops to 3 FPS (within 2–5 FPS envelope) when DXGI reports zero dirty rects,
-/// and snaps immediately back to target FPS (30–60 FPS) on screen activity.
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+pub fn monotonic_ms() -> u64 {
+    MONO_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Thread-safe handle to wake `AdaptiveFpsController` to full active FPS from any thread.
+#[derive(Clone)]
+pub struct ActivitySignal {
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+impl ActivitySignal {
+    pub fn mark(&self) {
+        self.last_activity_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
+    }
+}
+
+/// Wall-clock two-stage adaptive FPS throttling controller:
+/// Keeps full `active_fps` (up to 60 FPS) for a `2000 ms` grace window after any
+/// pixel, cursor, or remote input activity, then gently steps down to `15 FPS`
+/// (never 3 FPS) while keeping `AcquireNextFrame` waits <= 33 ms.
 pub struct AdaptiveFpsController {
     active_fps: u32,
     idle_fps: u32,
-    idle_streak: u32,
+    grace_ms: u64,
+    last_activity_ms: Arc<AtomicU64>,
     last_emit: Instant,
 }
 
 impl AdaptiveFpsController {
     pub fn new(active_fps: u32) -> Self {
+        Self::with_grace(active_fps, 2000)
+    }
+
+    pub fn with_grace(active_fps: u32, grace_ms: u64) -> Self {
+        let now_ms = monotonic_ms();
         Self {
             active_fps: active_fps.clamp(15, 60),
-            idle_fps: 3,
-            idle_streak: 0,
+            idle_fps: 15,
+            grace_ms,
+            last_activity_ms: Arc::new(AtomicU64::new(now_ms)),
             last_emit: Instant::now() - Duration::from_secs(1),
         }
     }
 
-    pub fn current_interval(&self) -> Duration {
-        let fps = if self.idle_streak >= 10 {
-            self.idle_fps
+    pub fn activity_signal(&self) -> ActivitySignal {
+        ActivitySignal {
+            last_activity_ms: self.last_activity_ms.clone(),
+        }
+    }
+
+    pub fn mark_activity(&self) {
+        self.last_activity_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
+    }
+
+    pub fn is_active(&self) -> bool {
+        monotonic_ms().saturating_sub(self.last_activity_ms.load(Ordering::Relaxed)) <= self.grace_ms
+    }
+
+    pub fn capture_timeout_ms(&self) -> u32 {
+        if self.is_active() {
+            16
         } else {
+            33
+        }
+    }
+
+    /// Remaining capture wait bounded by `capture_timeout_ms()` so idle 15 FPS
+    /// cadence (~66.6 ms) is not overshot by two full 33 ms waits + timer jitter.
+    pub fn next_capture_timeout_ms(&self) -> u32 {
+        let cap = self.capture_timeout_ms();
+        let interval = self.current_interval();
+        let elapsed = self.last_emit.elapsed();
+        if elapsed >= interval {
+            1
+        } else {
+            ((interval - elapsed).as_millis() as u32).clamp(1, cap)
+        }
+    }
+
+    pub fn current_interval(&self) -> Duration {
+        let fps = if self.is_active() {
             self.active_fps
+        } else {
+            self.idle_fps
         };
         Duration::from_micros(1_000_000 / fps as u64)
     }
 
     pub fn should_emit(&mut self, has_activity: bool) -> bool {
         if has_activity {
-            self.idle_streak = 0;
-        } else {
-            self.idle_streak = self.idle_streak.saturating_add(1);
+            self.mark_activity();
         }
         let now = Instant::now();
         if now.duration_since(self.last_emit) >= self.current_interval() {
@@ -309,14 +371,61 @@ impl AdaptiveFpsController {
 /// Helper to run `adb reverse tcp:<port> tcp:<port>` using explicit adb path.
 pub fn setup_adb_reverse(adb_path: &str, port: u16) -> Result<()> {
     let spec = format!("tcp:{port}");
-    let out = Command::new(adb_path)
-        .args(["reverse", &spec, &spec])
-        .output()?;
+    let mut cmd = Command::new(adb_path);
+    cmd.args(["reverse", &spec, &spec]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         anyhow::bail!("adb reverse failed: {}", stderr.trim());
     }
     Ok(())
+}
+
+/// Event-driven, non-blocking helper that locates `adb` and runs `adb reverse tcp:<port> tcp:<port>`.
+/// Silently no-ops if `adb` is not installed or no phone is attached.
+pub fn ensure_adb_reverse(port: u16) {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("ANDROID_HOME") {
+        #[cfg(windows)]
+        candidates.push(std::path::PathBuf::from(home).join("platform-tools").join("adb.exe"));
+        #[cfg(not(windows))]
+        candidates.push(std::path::PathBuf::from(home).join("platform-tools").join("adb"));
+    }
+    #[cfg(windows)]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            std::path::PathBuf::from(local)
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join("adb.exe"),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(std::path::PathBuf::from("/opt/homebrew/bin/adb"));
+        if let Ok(home) = std::env::var("HOME") {
+            candidates.push(
+                std::path::PathBuf::from(home)
+                    .join("Library/Android/sdk/platform-tools/adb"),
+            );
+        }
+    }
+    candidates.push(std::path::PathBuf::from("adb"));
+
+    for path in candidates {
+        if path.as_os_str() != "adb" && !path.exists() {
+            continue;
+        }
+        if setup_adb_reverse(&path.to_string_lossy(), port).is_ok() {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -349,13 +458,25 @@ mod tests {
 
     #[test]
     fn test_adaptive_fps_throttling() {
-        let mut ctrl = AdaptiveFpsController::new(60);
-        for _ in 0..10 {
-            let _ = ctrl.should_emit(false);
-        }
-        assert!(ctrl.current_interval() >= Duration::from_millis(300));
-        let _ = ctrl.should_emit(true);
+        let mut ctrl = AdaptiveFpsController::with_grace(60, 80);
+        // Active during grace window
+        assert!(ctrl.is_active());
         assert!(ctrl.current_interval() <= Duration::from_millis(20));
+        assert_eq!(ctrl.capture_timeout_ms(), 16);
+
+        // Past grace window -> steps down to 15 FPS idle floor (~66.6ms), never 3 FPS
+        std::thread::sleep(Duration::from_millis(95));
+        assert!(!ctrl.is_active());
+        let idle_iv = ctrl.current_interval();
+        assert!(idle_iv >= Duration::from_millis(60) && idle_iv <= Duration::from_millis(75));
+        assert_eq!(ctrl.capture_timeout_ms(), 33);
+
+        // Activity signal wakes back to 60 FPS immediately
+        let sig = ctrl.activity_signal();
+        sig.mark();
+        assert!(ctrl.is_active());
+        assert!(ctrl.current_interval() <= Duration::from_millis(20));
+        assert!(ctrl.should_emit(true));
     }
 
     #[test]
