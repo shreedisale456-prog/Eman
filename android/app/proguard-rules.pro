@@ -13,6 +13,9 @@
 # Keep Reverse-Mode MediaProjection & H.264 mirror classes
 -keep class com.eman.client.mirror.** { *; }
 
+# Keep Apple-style UI tokens & Compose screens
+-keep class com.eman.client.ui.** { *; }
+
 # Keep ZXing QR decoder
 -keep class com.google.zxing.** { *; }
 -dontwarn com.google.zxing.**

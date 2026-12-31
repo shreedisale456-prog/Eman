@@ -75,6 +75,12 @@ import com.eman.client.net.TlsPinning
 import com.eman.client.proto.EmanProto
 import com.eman.client.store.PairedHostRecord
 import com.eman.client.store.PairedHostStore
+import com.eman.client.ui.EmanHomeScreen
+import com.eman.client.ui.EmanTokens
+import com.eman.client.ui.EmanType
+import com.eman.client.ui.ManualPairSafetySheet
+import com.eman.client.ui.UsbPinPairSheet
+import com.eman.client.ui.fluidPress
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
@@ -371,7 +377,7 @@ fun EmanApp() {
         if (granted) showQrScanner = true else bannerMsg = "Camera permission required for QR scan"
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(BgDark)) {
+    Box(modifier = Modifier.fillMaxSize().background(EmanTokens.Canvas)) {
         if (showQrScanner) {
             QrScannerOverlay(
                 onScanned = { raw ->
@@ -384,228 +390,59 @@ fun EmanApp() {
                         bannerMsg = "Invalid QR: ${e.message}"
                     }
                 },
+                onManualFallback = {
+                    showQrScanner = false
+                    showManualDialog = true
+                },
+                onUsbFallback = {
+                    showQrScanner = false
+                    showUsbPairDialog = true
+                },
                 onCancel = { showQrScanner = false }
             )
         } else if (!connected) {
-            Column(
-                modifier = Modifier.fillMaxSize().padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "EMAN",
-                        color = Color.White,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = { showManualDialog = true },
-                            border = BorderStroke(1.dp, BorderSubtle)
-                        ) { Text("Manual Pair", color = Color.White, fontSize = 12.sp) }
-                        Button(
-                            onClick = {
-                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                                    PackageManager.PERMISSION_GRANTED
-                                ) showQrScanner = true else camPermLauncher.launch(Manifest.permission.CAMERA)
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
-                        ) { Text("Scan QR", color = Color.White, fontSize = 12.sp) }
+            EmanHomeScreen(
+                pairedHosts = pairedHosts,
+                discoveredMap = discoveredMap,
+                usbReady = usbReady,
+                isMirroring = isMirroring,
+                mirrorHostName = mirrorHostName,
+                mirrorFps = mirrorFps,
+                mirrorRttMs = mirrorRttMs,
+                a11yReady = a11yReady,
+                bannerMsg = bannerMsg,
+                sheetOpen = showUsbPairDialog || showManualDialog,
+                onDismissBanner = { bannerMsg = null },
+                onUsbConnectOrPair = {
+                    val firstHost = pairedHosts.firstOrNull()
+                    if (firstHost != null) {
+                        launchSession(firstHost, listOf("127.0.0.1") + firstHost.addrs)
+                    } else {
+                        showUsbPairDialog = true
                     }
-                }
-
-                if (bannerMsg != null) {
-                    Surface(
-                        color = SurfaceCard,
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, BorderSubtle),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(bannerMsg!!, color = Color(0xFFFFD60A), fontSize = 13.sp, modifier = Modifier.padding(12.dp))
+                },
+                onStopMirroring = {
+                    val stopIntent = Intent(context, MirrorForegroundService::class.java).apply {
+                        action = MirrorForegroundService.ACTION_STOP
                     }
-                }
-
-                if (usbReady) {
-                    Surface(
-                        color = ElectricBlue.copy(alpha = 0.16f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, ElectricBlue),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text("USB Direct Ready • Ultra-Low Latency", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                Text("127.0.0.1:7420 tunnel active", color = Color(0xFFB0D4FF), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                            }
-                            val firstHost = pairedHosts.firstOrNull()
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (firstHost != null) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            startMirroringTo(firstHost, listOf("127.0.0.1") + firstHost.addrs)
-                                        },
-                                        border = BorderStroke(1.dp, ElectricBlue)
-                                    ) { Text("Mirror Phone", color = Color.White, fontSize = 12.sp) }
-                                }
-                                Button(
-                                    onClick = {
-                                        if (firstHost != null) {
-                                            launchSession(firstHost, listOf("127.0.0.1") + firstHost.addrs)
-                                        } else {
-                                            showUsbPairDialog = true
-                                        }
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
-                                ) { Text(if (firstHost != null) "Control PC" else "Pair USB", color = Color.White, fontSize = 12.sp) }
-                            }
-                        }
-                    }
-                }
-
-                if (isMirroring) {
-                    Surface(
-                        color = SurfaceCard,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, ElectricBlue),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(ElectricBlue))
-                                        Text("Mirroring to $mirrorHostName", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                    }
-                                    Text("$mirrorFps fps • $mirrorRttMs ms", color = Color(0xFFB0D4FF), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                                }
-                                Button(
-                                    onClick = {
-                                        val stopIntent = Intent(context, MirrorForegroundService::class.java).apply {
-                                            action = MirrorForegroundService.ACTION_STOP
-                                        }
-                                        context.startService(stopIntent)
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = DisconnectRed)
-                                ) { Text("Stop Mirroring", color = Color.White, fontSize = 12.sp) }
-                            }
-                            if (a11yReady) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(OnlineGreen))
-                                    Text("Wireless Control Ready", color = OnlineGreen, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                                }
-                            } else {
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                                        },
-                                        border = BorderStroke(1.dp, BorderSubtle)
-                                    ) { Text("Enable Wireless Control", color = Color(0xFFE5E5E7), fontSize = 12.sp) }
-                                    Text(
-                                        "If blocked on Android 15, open App Info -> 3 dots -> Allow restricted settings",
-                                        color = Color(0xFF8E8E93),
-                                        fontSize = 10.sp
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Text("PAIRED DEVICES", color = Color(0xFF8E8E93), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-
-                if (pairedHosts.isEmpty()) {
-                    Surface(
-                        color = SurfaceCard,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, BorderSubtle),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = "No paired PCs yet. On your PC tray icon click 'Pair New Device (QR + PIN)...' and tap Scan QR.",
-                            color = Color(0xFF8E8E93),
-                            fontSize = 13.sp,
-                            modifier = Modifier.padding(16.dp)
-                        )
-                    }
-                } else {
-                    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        items(pairedHosts, key = { it.hostId }) { host ->
-                            val mdnsMatch = discoveredMap[host.hostId]
-                            val isOnline = mdnsMatch != null || usbReady
-                            Surface(
-                                color = SurfaceCard,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, BorderSubtle),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(14.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(if (isOnline) OnlineGreen else Color(0xFF48484A)))
-                                            Text(host.hostName, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                                            Text(host.hostOs.uppercase(), color = ElectricBlue, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                                        }
-                                        val ipSummary = mdnsMatch?.ip ?: host.addrs.firstOrNull() ?: "127.0.0.1"
-                                        Text("$ipSummary:${host.port}", color = Color(0xFF8E8E93), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                                    }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        TextButton(onClick = {
-                                            store.removeHost(host.hostId)
-                                            pairedHosts = store.listHosts()
-                                        }) { Text("Unpair", color = DisconnectRed, fontSize = 11.sp) }
-                                        OutlinedButton(
-                                            onClick = {
-                                                val ordered = buildList {
-                                                    if (usbReady) add("127.0.0.1")
-                                                    if (mdnsMatch != null) add(mdnsMatch.ip)
-                                                    addAll(host.addrs)
-                                                }.distinct()
-                                                startMirroringTo(host, ordered)
-                                            },
-                                            border = BorderStroke(1.dp, BorderSubtle)
-                                        ) { Text("Mirror Phone", color = Color.White, fontSize = 11.sp) }
-                                        Button(
-                                            onClick = {
-                                                val ordered = buildList {
-                                                    if (usbReady) add("127.0.0.1")
-                                                    if (mdnsMatch != null) add(mdnsMatch.ip)
-                                                    addAll(host.addrs)
-                                                }.distinct()
-                                                launchSession(host, ordered)
-                                            },
-                                            colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
-                                        ) { Text("Control PC", color = Color.White, fontSize = 11.sp) }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+                    context.startService(stopIntent)
+                },
+                onControlHost = { host, ordered -> launchSession(host, ordered) },
+                onMirrorHost = { host, ordered -> startMirroringTo(host, ordered) },
+                onUnpairHost = { host ->
+                    store.removeHost(host.hostId)
+                    pairedHosts = store.listHosts()
+                },
+                onScanQr = {
+                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                        PackageManager.PERMISSION_GRANTED
+                    ) showQrScanner = true else camPermLauncher.launch(Manifest.permission.CAMERA)
+                },
+                onManualPair = { showManualDialog = true }
+            )
 
             if (showUsbPairDialog) {
-                UsbPinPairDialog(
+                UsbPinPairSheet(
                     onDismiss = { showUsbPairDialog = false },
                     onScanQr = {
                         showUsbPairDialog = false
@@ -621,7 +458,8 @@ fun EmanApp() {
             }
 
             if (showManualDialog) {
-                ManualPairSafetyDialog(
+                ManualPairSafetySheet(
+                    store = store,
                     onDismiss = { showManualDialog = false },
                     onPaired = { rec ->
                         showManualDialog = false
@@ -632,8 +470,7 @@ fun EmanApp() {
                     onError = { err ->
                         showManualDialog = false
                         bannerMsg = "Manual Pairing failed: $err"
-                    },
-                    store = store
+                    }
                 )
             }
         } else {
@@ -658,6 +495,7 @@ fun EmanApp() {
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
                                 viewportMapper.updateSizes(width.toFloat(), height.toFloat(), 1280f, 720f)
+                                applyViewportTransform()
                                 sess?.attachSurface(Surface(st))
                             }
                             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
@@ -757,12 +595,15 @@ fun EmanApp() {
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Floating Collapsible Pill HUD (draggable, 4s auto-dim)
+            // Top-Center Floating Translucent HUD Pill (Apple Dynamic Island style)
             Surface(
-                color = SurfaceCard.copy(alpha = if (hudExpanded) 0.94f else 0.55f),
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(1.dp, BorderSubtle),
+                color = EmanTokens.GlassPill.copy(alpha = if (hudExpanded) 0.94f else 0.78f),
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, EmanTokens.GlassSpecular),
                 modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 8.dp)
                     .offset { IntOffset(hudOffsetX.roundToInt(), hudOffsetY.roundToInt()) }
                     .pointerInput(Unit) {
                         detectDragGestures { change, dragAmount ->
@@ -773,80 +614,128 @@ fun EmanApp() {
                         }
                     }
             ) {
-                if (!hudExpanded) {
-                    TextButton(
-                        onClick = {
-                            hudExpanded = true
+                Row(
+                    modifier = Modifier
+                        .height(38.dp)
+                        .clickable {
+                            hudExpanded = !hudExpanded
                             hudLastInteract = System.currentTimeMillis()
-                        },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        }
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(Modifier.size(7.dp).clip(CircleShape).background(EmanTokens.Green))
+                    Text("$fpsText • $rttText", style = EmanType.Telemetry)
+                    Box(Modifier.width(1.dp).height(14.dp).background(EmanTokens.HairlineControl))
+                    Text(
+                        if (trackpadMode) "Trackpad" else "Touch",
+                        color = EmanTokens.Blue,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(if (hudExpanded) "▴" else "▾", color = EmanTokens.TextSecondary, fontSize = 11.sp)
+                }
+            }
+
+            if (zoomScaleState > 1.05f) {
+                Surface(
+                    color = EmanTokens.GlassPill,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, EmanTokens.GlassSpecular),
+                    modifier = Modifier.align(Alignment.TopStart).statusBarsPadding().padding(start = 12.dp, top = 54.dp)
+                ) {
+                    Text(
+                        String.format("%.1fx", zoomScaleState),
+                        style = EmanType.Telemetry,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            if (hudExpanded) {
+                Surface(
+                    color = EmanTokens.GlassHeavy,
+                    shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
+                    border = BorderStroke(1.dp, EmanTokens.GlassSpecular),
+                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text("HUD • $fpsText", color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp).horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Button(
-                            onClick = {
-                                trackpadMode = !trackpadMode
-                                hudLastInteract = System.currentTimeMillis()
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = if (trackpadMode) ElectricBlue else BorderSubtle),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                        ) { Text(if (trackpadMode) "Trackpad" else "Touch", color = Color.White, fontSize = 11.sp) }
-
-                        Button(
-                            onClick = {
-                                showKeyboardBar = !showKeyboardBar
-                                hudLastInteract = System.currentTimeMillis()
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = if (showKeyboardBar) ElectricBlue else BorderSubtle),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                        ) { Text("Keys", color = Color.White, fontSize = 11.sp) }
-
-                        val mons = serverInfo?.monitors ?: emptyList()
-                        val curMon = serverInfo?.activeMonitorId ?: 0
-                        Button(
-                            onClick = {
-                                val next = if (mons.isNotEmpty()) (curMon + 1) % mons.size else 0
-                                sess?.sendSwitchMonitor(next)
-                                hudLastInteract = System.currentTimeMillis()
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = BorderSubtle),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                        ) { Text("M${curMon + 1}", color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
-
-                        Button(
-                            onClick = {
-                                viewportMapper.reset()
-                                applyViewportTransform()
-                                hudLastInteract = System.currentTimeMillis()
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (zoomScaleState > 1.05f) ElectricBlue else BorderSubtle
-                            ),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                        ) { Text("1x", color = Color.White, fontSize = 11.sp) }
-
-                        Text(
-                            text = "$fpsText • $rttText • $bitrateText",
-                            color = Color(0xFFB0B0B0),
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.padding(horizontal = 4.dp)
+                        Box(
+                            Modifier
+                                .align(Alignment.CenterHorizontally)
+                                .size(36.dp, 4.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(EmanTokens.Grabber)
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Button(
+                                onClick = {
+                                    trackpadMode = !trackpadMode
+                                    hudLastInteract = System.currentTimeMillis()
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (trackpadMode) EmanTokens.Blue else EmanTokens.Control
+                                ),
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                            ) { Text(if (trackpadMode) "Trackpad" else "Touch", color = EmanTokens.TextPrimary, fontSize = 12.sp) }
 
-                        Button(
-                            onClick = {
-                                modifierBar.releaseAll().forEach { sess?.sendKeyEvent(it) }
-                                sess?.close("Disconnected by user")
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = DisconnectRed),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                        ) { Text("Disconnect", color = Color.White, fontSize = 11.sp) }
+                            Button(
+                                onClick = {
+                                    showKeyboardBar = !showKeyboardBar
+                                    hudLastInteract = System.currentTimeMillis()
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (showKeyboardBar) EmanTokens.Blue else EmanTokens.Control
+                                ),
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                            ) { Text("Keys", color = EmanTokens.TextPrimary, fontSize = 12.sp) }
+
+                            val mons = serverInfo?.monitors ?: emptyList()
+                            val curMon = serverInfo?.activeMonitorId ?: 0
+                            Button(
+                                onClick = {
+                                    val next = if (mons.isNotEmpty()) (curMon + 1) % mons.size else 0
+                                    sess?.sendSwitchMonitor(next)
+                                    hudLastInteract = System.currentTimeMillis()
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = EmanTokens.Control),
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                            ) { Text("Mon ${curMon + 1}", color = EmanTokens.TextPrimary, fontSize = 12.sp) }
+
+                            Button(
+                                onClick = {
+                                    viewportMapper.reset()
+                                    applyViewportTransform()
+                                    hudLastInteract = System.currentTimeMillis()
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (zoomScaleState > 1.05f) EmanTokens.Blue else EmanTokens.Control
+                                ),
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                            ) { Text("1.0x", color = EmanTokens.TextPrimary, fontSize = 12.sp) }
+
+                            Button(
+                                onClick = {
+                                    modifierBar.releaseAll().forEach { sess?.sendKeyEvent(it) }
+                                    sess?.close("Disconnected by user")
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = EmanTokens.Red),
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                            ) { Text("End", color = EmanTokens.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                        }
                     }
                 }
             }
@@ -1127,9 +1016,16 @@ fun ManualPairSafetyDialog(
 }
 
 @Composable
-fun QrScannerOverlay(onScanned: (String) -> Unit, onCancel: () -> Unit) {
+fun QrScannerOverlay(
+    onScanned: (String) -> Unit,
+    onManualFallback: () -> Unit,
+    onUsbFallback: () -> Unit,
+    onCancel: () -> Unit
+) {
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     val handled = remember { AtomicBoolean(false) }
+    var torchOn by remember { mutableStateOf(false) }
+    var boundCamera by remember { mutableStateOf<androidx.camera.core.Camera?>(null) }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
@@ -1160,17 +1056,120 @@ fun QrScannerOverlay(onScanned: (String) -> Unit, onCancel: () -> Unit) {
                         }
                     }
                     provider.unbindAll()
-                    provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                    boundCamera = provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
                 }, ContextCompat.getMainExecutor(ctx))
                 pv
             },
             modifier = Modifier.fillMaxSize()
         )
-        Button(
-            onClick = onCancel,
-            colors = ButtonDefaults.buttonColors(containerColor = DisconnectRed),
-            modifier = Modifier.align(Alignment.BottomCenter).padding(24.dp)
-        ) { Text("Cancel Scan", color = Color.White) }
+
+        // Top Floating Translucent Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                color = EmanTokens.GlassPill,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, EmanTokens.GlassSpecular),
+                modifier = Modifier.size(40.dp).clickable { onCancel() }
+            ) {
+                Box(contentAlignment = Alignment.Center) { Text("X", color = EmanTokens.TextPrimary, fontSize = 14.sp) }
+            }
+            Surface(
+                color = EmanTokens.GlassPill,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, EmanTokens.GlassSpecular)
+            ) {
+                Text(
+                    "Scan PC or Mac QR",
+                    color = EmanTokens.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+            }
+            Surface(
+                color = if (torchOn) EmanTokens.Blue else EmanTokens.GlassPill,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, EmanTokens.GlassSpecular),
+                modifier = Modifier.size(40.dp).clickable {
+                    torchOn = !torchOn
+                    boundCamera?.cameraControl?.enableTorch(torchOn)
+                }
+            ) {
+                Box(contentAlignment = Alignment.Center) { Text("⚡", color = EmanTokens.TextPrimary, fontSize = 14.sp) }
+            }
+        }
+
+        // Precision Reticle Frame + Helper Pill
+        Column(
+            modifier = Modifier.align(Alignment.Center),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(18.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(240.dp)
+                    .border(2.dp, EmanTokens.TextPrimary.copy(alpha = 0.85f), RoundedCornerShape(24.dp))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .fillMaxWidth(0.78f)
+                        .height(1.5.dp)
+                        .background(EmanTokens.Blue.copy(alpha = 0.8f))
+                )
+            }
+            Surface(
+                color = EmanTokens.GlassHeavy,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, EmanTokens.GlassSpecular)
+            ) {
+                Text(
+                    "Open Pair New Device in your PC System Tray",
+                    color = EmanTokens.TextPrimary,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+            }
+        }
+
+        // Bottom Translucent Action Capsule
+        Surface(
+            color = EmanTokens.GlassHeavy,
+            shape = RoundedCornerShape(24.dp),
+            border = BorderStroke(1.dp, EmanTokens.GlassSpecular),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 20.dp)
+                .fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onManualFallback,
+                    border = BorderStroke(1.dp, EmanTokens.HairlineControl),
+                    colors = ButtonDefaults.outlinedButtonColors(containerColor = EmanTokens.Control),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.weight(1f).height(44.dp)
+                ) { Text("Enter PIN Manually", color = EmanTokens.TextPrimary, fontSize = 12.sp, maxLines = 1) }
+
+                Button(
+                    onClick = onUsbFallback,
+                    colors = ButtonDefaults.buttonColors(containerColor = EmanTokens.Blue),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.weight(1f).height(44.dp)
+                ) { Text("Pair via USB Instead", color = EmanTokens.TextPrimary, fontSize = 12.sp, maxLines = 1) }
+            }
+        }
     }
 }
 
