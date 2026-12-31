@@ -1011,7 +1011,10 @@ fun ManualPairSafetyDialog(
                             }
                             busy = false
                             res.fold(
-                                onSuccess = { onPaired(it) },
+                                onSuccess = { (rec, sock) ->
+                                    try { sock.close() } catch (_: Exception) {}
+                                    onPaired(rec)
+                                },
                                 onFailure = { onError(it.message ?: "Pairing rejected") }
                             )
                         }
