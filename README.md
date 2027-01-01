@@ -1,6 +1,7 @@
-# Harness-1.2 - By shree
+# Eman
+### Instant, Hardware-Accelerated PC/Mac ↔ Android Continuity & Screen Mirroring
 
-**Harness-1.2** (codename `eman`) is a lightweight, hardware-accelerated, bidirectional **PC / Mac ↔ Android** remote desktop and screen-mirroring system built in **Rust** and **Native Kotlin (Jetpack Compose)**. It brings sub-second USB/Wi-Fi pairing, 60 FPS adaptive hardware H.264 streaming, and Apple-style desktop-to-phone mirroring to Windows, macOS, and Android—without Electron, cloud relays, or heavy background bloat.
+**Eman** is a lightweight, hardware-accelerated, bidirectional **PC / Mac ↔ Android** remote desktop and screen-mirroring system built in **Rust** and **Native Kotlin (Jetpack Compose)**. It brings sub-second USB/Wi-Fi pairing, 60 FPS adaptive hardware H.264 streaming, and Apple-style desktop-to-phone mirroring to Windows, macOS, and Android—without Electron, cloud relays, or heavy background bloat.
 
 ---
 
@@ -10,26 +11,26 @@
 Downloads the latest release, extracts `eman-host.exe` to your Desktop, and launches the tray host in one PowerShell command:
 
 ```powershell
-irm https://github.com/shreedisale456-prog/Harness-1.2-By-shree/releases/latest/download/eman-host-windows-x64-v2.0.1.zip -OutFile "$env:TEMP\eman-host.zip"; Expand-Archive "$env:TEMP\eman-host.zip" "$env:USERPROFILE\Desktop\eman-host" -Force; Start-Process "$env:USERPROFILE\Desktop\eman-host\eman-host.exe"
+irm https://github.com/shreedisale456-prog/Eman/releases/latest/download/eman-host-windows-x64-v2.0.1.zip -OutFile "$env:TEMP\eman-host.zip"; Expand-Archive "$env:TEMP\eman-host.zip" "$env:USERPROFILE\Desktop\eman-host" -Force; Start-Process "$env:USERPROFILE\Desktop\eman-host\eman-host.exe"
 ```
 
 ### Android Client (`APK`, Android 8.0+ / API 26+)
-Download and install via `adb` in one command (or download `eman-android-v2.0.1-release.apk` directly from [Releases](https://github.com/shreedisale456-prog/Harness-1.2-By-shree/releases/latest)):
+Download and install via `adb` in one command (or download `eman-android-v2.0.1-release.apk` directly from [Releases](https://github.com/shreedisale456-prog/Eman/releases/latest)):
 
 ```bash
-curl -LO https://github.com/shreedisale456-prog/Harness-1.2-By-shree/releases/latest/download/eman-android-v2.0.1-release.apk && adb install -r eman-android-v2.0.1-release.apk
+curl -LO https://github.com/shreedisale456-prog/Eman/releases/latest/download/eman-android-v2.0.1-release.apk && adb install -r eman-android-v2.0.1-release.apk
 ```
 
 ### macOS (`Apple Silicon arm64`)
 ```bash
-curl -L https://github.com/shreedisale456-prog/Harness-1.2-By-shree/releases/latest/download/eman-host-macos-arm64-v2.0.1.tar.gz | tar -xz -C ~/Desktop && open ~/Desktop/EmanHost.app
+curl -L https://github.com/shreedisale456-prog/Eman/releases/latest/download/eman-host-macos-arm64-v2.0.1.tar.gz | tar -xz -C ~/Desktop && open ~/Desktop/EmanHost.app
 ```
 
 ---
 
 ## Detailed Summary
 
-Modern remote desktop tools are often either too heavy (CPU-encoding WebRTC/Electron wrappers that peg dual-core laptops) or locked into a single ecosystem. **Harness-1.2** solves both problems with a bare-metal native pipeline:
+Modern remote desktop tools are often either too heavy (CPU-encoding WebRTC/Electron wrappers that peg dual-core laptops) or locked into a single ecosystem. **Eman** solves both problems with a bare-metal native pipeline:
 
 - **Bidirectional Control & Mirroring:**
   - **Android → PC/Mac:** Stream your Windows or macOS desktop to your phone at up to **60 FPS** with hardware H.264 encoding, touch/trackpad mouse injection, keyboard/text input, multi-monitor switching, and clipboard sync.
@@ -68,7 +69,7 @@ Modern remote desktop tools are often either too heavy (CPU-encoding WebRTC/Elec
 
 ## Inspiration
 
-**Harness-1.2** was inspired by **Apple Continuity / iPhone Mirroring** (macOS ↔ iPhone seamless bidirectional mirroring and control) and engineered by **Shree** to bring that same instant, fluid, hardware-accelerated experience to **Windows, macOS, and Android**—specifically tuned and verified to run effortlessly on modest hardware (tested on an Intel Core i3-6100, Intel HD Graphics 530, 8 GB RAM at ~1% idle CPU and ~102 MB RAM).
+**Eman** was inspired by **Apple Continuity / iPhone Mirroring** (macOS ↔ iPhone seamless bidirectional mirroring and control) and engineered by **Shree** to bring that same instant, fluid, hardware-accelerated experience to **Windows, macOS, and Android**—specifically tuned and verified to run effortlessly on modest hardware (tested on an Intel Core i3-6100, Intel HD Graphics 530, 8 GB RAM at ~1% idle CPU and ~102 MB RAM).
 
 ---
 
